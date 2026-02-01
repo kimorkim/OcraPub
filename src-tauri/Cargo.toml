@@ -1,0 +1,24 @@
+[package]
+name = "ocra-studio"
+version = "0.1.0"
+description = "OCR to Markdown and ePub"
+authors = ["you"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2.5.3", features = [] }
+
+[dependencies]
+tauri = { version = "2.9.5", features = [] }
+tauri-plugin-dialog = "2.6.0"
+tauri-plugin-os = "2.3.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+epub-builder = "0.7"
+pulldown-cmark = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+html-escape = "0.2"
+ lopdf = "0.39.0"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

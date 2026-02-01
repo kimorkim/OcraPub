@@ -1,0 +1,7 @@
+paddlepaddle>=3.2.1
+paddleocr[doc-parser]
+pypdf>=4.2.0
+transformers>=5.0.0
+torch
+pillow
+pypdfium2
