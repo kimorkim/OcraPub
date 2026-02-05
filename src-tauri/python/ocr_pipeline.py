@@ -139,6 +139,164 @@ def _extract_lighton_bboxes(text: str, image, output_dir: str, page_index: int) 
     return pattern.sub(replace, cleaned)
 
 
+def _resolve_onnx_providers(requested: str | None) -> tuple[list[str], str | None]:
+    try:
+        import onnxruntime as ort
+    except Exception as exc:
+        raise RuntimeError(
+            "ONNX Runtime을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
+        ) from exc
+
+    available = ort.get_available_providers()
+    requested = (requested or "auto").lower()
+
+    if requested in ("cpu",):
+        return ["CPUExecutionProvider"], None
+
+    if requested in ("dml", "directml", "gpu"):
+        if "DmlExecutionProvider" in available:
+            return ["DmlExecutionProvider", "CPUExecutionProvider"], None
+        return ["CPUExecutionProvider"], "DirectML을 사용할 수 없어 CPU로 전환했습니다."
+
+    if requested in ("cuda",):
+        if "CUDAExecutionProvider" in available:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"], None
+        return ["CPUExecutionProvider"], "CUDA를 사용할 수 없어 CPU로 전환했습니다."
+
+    if "DmlExecutionProvider" in available:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"], None
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], None
+    return ["CPUExecutionProvider"], None
+
+
+def _build_rapidocr_engine(
+    det_model_path: str | None,
+    rec_model_path: str | None,
+    cls_model_path: str | None,
+    rec_dict_path: str | None,
+    providers: list[str],
+):
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception as exc:
+        raise RuntimeError(
+            "RapidOCR 의존성을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
+        ) from exc
+
+    import inspect
+
+    kwargs: dict[str, object] = {}
+    if det_model_path:
+        kwargs["det_model_path"] = det_model_path
+    if rec_model_path:
+        kwargs["rec_model_path"] = rec_model_path
+    if cls_model_path:
+        kwargs["cls_model_path"] = cls_model_path
+    if rec_dict_path:
+        if "rec_char_dict_path" in inspect.signature(RapidOCR.__init__).parameters:
+            kwargs["rec_char_dict_path"] = rec_dict_path
+        elif "rec_char_dict" in inspect.signature(RapidOCR.__init__).parameters:
+            kwargs["rec_char_dict"] = rec_dict_path
+    signature = inspect.signature(RapidOCR.__init__).parameters
+    if "onnxruntime_providers" in signature:
+        kwargs["onnxruntime_providers"] = providers
+    elif "providers" in signature:
+        kwargs["providers"] = providers
+
+    return RapidOCR(**kwargs)
+
+
+def _format_rapidocr_markdown(result) -> str:
+    if not result:
+        return ""
+    lines: list[str] = []
+    for item in result:
+        text = None
+        if isinstance(item, dict):
+            text = item.get("text") or item.get("rec_text")
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            text = item[1]
+        if text and isinstance(text, str):
+            cleaned = text.strip()
+            if cleaned:
+                lines.append(cleaned)
+    return "\n".join(lines)
+
+
+def _run_onnx_pipeline(
+    input_path: str,
+    output_dir: str,
+    progress_file: str | None,
+    total_pages: int | None,
+) -> dict:
+    try:
+        import numpy as np
+        import pypdfium2 as pdfium
+        from PIL import Image
+    except Exception as exc:
+        raise RuntimeError(
+            "ONNX OCR 의존성을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
+        ) from exc
+
+    det_model_path = os.environ.get("OCRA_ONNX_DET_PATH")
+    rec_model_path = os.environ.get("OCRA_ONNX_REC_PATH")
+    cls_model_path = os.environ.get("OCRA_ONNX_CLS_PATH")
+    rec_dict_path = os.environ.get("OCRA_ONNX_REC_DICT_PATH")
+    provider_pref = os.environ.get("OCRA_ONNX_PROVIDER", "auto")
+
+    if det_model_path and not os.path.exists(det_model_path):
+        raise RuntimeError(f"ONNX det 모델 경로를 찾을 수 없습니다: {det_model_path}")
+    if rec_model_path and not os.path.exists(rec_model_path):
+        raise RuntimeError(f"ONNX rec 모델 경로를 찾을 수 없습니다: {rec_model_path}")
+    if cls_model_path and not os.path.exists(cls_model_path):
+        raise RuntimeError(f"ONNX cls 모델 경로를 찾을 수 없습니다: {cls_model_path}")
+    if rec_dict_path and not os.path.exists(rec_dict_path):
+        raise RuntimeError(f"ONNX rec 딕셔너리 경로를 찾을 수 없습니다: {rec_dict_path}")
+
+    providers, warning = _resolve_onnx_providers(provider_pref)
+    ocr_engine = _build_rapidocr_engine(
+        det_model_path=det_model_path,
+        rec_model_path=rec_model_path,
+        cls_model_path=cls_model_path,
+        rec_dict_path=rec_dict_path,
+        providers=providers,
+    )
+
+    pdf = pdfium.PdfDocument(input_path)
+    total = total_pages or len(pdf)
+    combined_md_parts: list[str] = []
+    scale = 200 / 72
+
+    with tempfile.TemporaryDirectory(dir=output_dir) as temp_dir:
+        for index in range(len(pdf)):
+            page = pdf[index]
+            image = page.render(scale=scale).to_pil()
+            if not isinstance(image, Image.Image):
+                image = Image.fromarray(image)
+            image_np = np.array(image)
+
+            result, _elapsed = ocr_engine(image_np)
+            page_md = _format_rapidocr_markdown(result)
+
+            page_dir = os.path.join(temp_dir, f"page_{index + 1:04d}")
+            os.makedirs(page_dir, exist_ok=True)
+            page_md_path = os.path.join(page_dir, f"page_{index + 1:04d}.md")
+            with open(page_md_path, "w", encoding="utf-8") as handle:
+                handle.write(page_md)
+
+            if page_md.strip():
+                combined_md_parts.append(page_md)
+            _write_progress(progress_file, index + 1, total)
+
+    combined_md = "\n\n---\n\n".join(part for part in combined_md_parts if part.strip())
+    combined_path = os.path.join(output_dir, "combined.md")
+    with open(combined_path, "w", encoding="utf-8") as handle:
+        handle.write(combined_md)
+
+    return {"markdown_path": combined_path, "markdown": combined_md, "warning": warning}
+
+
 def _resolve_device_for_lighton(device: str, force_cpu: bool) -> tuple[str, str | None]:
     try:
         import torch
@@ -200,6 +358,9 @@ def run_pipeline(input_path: str, output_dir: str, progress_file: str | None, to
         os.environ["PADDLEOCR_USE_GPU"] = "0"
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.makedirs(output_dir, exist_ok=True)
+
+    if model == "onnx":
+        return _run_onnx_pipeline(input_path, output_dir, progress_file, total_pages)
 
     if model == "lighton":
         try:

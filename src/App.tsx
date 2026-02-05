@@ -27,7 +27,7 @@ type ProgressPayload = {
 export default function App() {
   const [inputMode, setInputMode] = useState<"pdf" | "md">("pdf");
   const [deviceMode, setDeviceMode] = useState<"auto" | "cpu" | "gpu">("auto");
-  const [modelMode, setModelMode] = useState<"paddle" | "lighton">("paddle");
+  const [modelMode, setModelMode] = useState<"paddle" | "lighton" | "onnx">("paddle");
   const [lightonForceCpu, setLightonForceCpu] = useState(true);
   const [lightonExtractImages, setLightonExtractImages] = useState(false);
   const [pdfPath, setPdfPath] = useState<string | null>(null);
@@ -92,8 +92,8 @@ export default function App() {
 
   useEffect(() => {
     const stored = window.localStorage.getItem("ocra.model");
-    if (stored === "lighton") {
-      setModelMode("lighton");
+    if (stored === "lighton" || stored === "onnx") {
+      setModelMode(stored);
     }
   }, []);
 
@@ -431,7 +431,11 @@ export default function App() {
           </div>
           <div className="chip-group">
             <div className="chip">
-              {modelMode === "lighton" ? "LightOnOCR-2-1B" : "PaddleOCR-VL-1.5"}
+              {modelMode === "lighton"
+                ? "LightOnOCR-2-1B"
+                : modelMode === "onnx"
+                  ? "PaddleOCR-ONNX"
+                  : "PaddleOCR-VL-1.5"}
             </div>
             <div className="chip">Local Runtime</div>
             <button type="button" className="icon-button" onClick={() => setShowSettings(true)}>
@@ -466,7 +470,9 @@ export default function App() {
                 <div className="setting-row">
                   <div>
                     <div className="setting-label">OCR 모델</div>
-                    <div className="setting-desc">기본은 PaddleOCR, 필요 시 LightOnOCR-2-1B로 전환합니다.</div>
+                    <div className="setting-desc">
+                      기본은 PaddleOCR, 필요 시 LightOnOCR 또는 ONNX(Det/Rec)로 전환합니다.
+                    </div>
                   </div>
                   <div className="mode-toggle">
                     <button
@@ -488,6 +494,16 @@ export default function App() {
                       }}
                     >
                       LightOnOCR
+                    </button>
+                    <button
+                      type="button"
+                      className={`toggle-button ${modelMode === "onnx" ? "active" : ""}`}
+                      onClick={() => {
+                        setModelMode("onnx");
+                        window.localStorage.setItem("ocra.model", "onnx");
+                      }}
+                    >
+                      PaddleOCR ONNX
                     </button>
                   </div>
                 </div>
