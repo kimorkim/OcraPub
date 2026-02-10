@@ -448,7 +448,7 @@ export default function App() {
                 <div className="setting-row">
                   <div>
                     <div className="setting-label">OCR 백엔드</div>
-                    <div className="setting-desc">MLX 또는 Transformers 기반 OCR을 선택합니다.</div>
+                    <div className="setting-desc">MLX 또는 PaddleOCR 문서 파서를 선택합니다.</div>
                   </div>
                   <div className="mode-toggle">
                     <button

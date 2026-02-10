@@ -196,7 +196,6 @@ def _cleanup_mlx_text(text: str) -> str:
 
 def _mlx_generate_with_api(model, processor, prompt: str, image, max_tokens: int) -> str:
     from mlx_vlm import generate
-
     try:
         result = generate(
             model,
