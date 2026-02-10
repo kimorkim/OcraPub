@@ -7,6 +7,8 @@ onnxruntime-directml; platform_system=="Windows"
 pypdf>=4.2.0
 mlx
 mlx-vlm
-torchvision
+transformers>=5.0.0
+torch==2.5.1
+torchvision==0.20.1
 pillow
 pypdfium2

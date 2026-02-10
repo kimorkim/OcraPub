@@ -343,6 +343,158 @@ def _run_mlx_ocr(
     return {"markdown_path": combined_path, "markdown": combined_md, "warning": warning}
 
 
+def _resolve_glm_device(device: str) -> tuple[str, str | None]:
+    try:
+        import torch
+    except Exception:
+        return "cpu", "torch가 설치되지 않아 CPU로 전환했습니다."
+
+    if device == "cpu":
+        return "cpu", None
+    if device == "gpu":
+        if torch.cuda.is_available():
+            return "cuda", None
+        if torch.backends.mps.is_available():
+            return "mps", None
+        return "cpu", "GPU(MPS/CUDA) 사용 불가로 CPU로 전환했습니다."
+    if torch.cuda.is_available():
+        return "cuda", None
+    if torch.backends.mps.is_available():
+        return "mps", None
+    return "cpu", None
+
+
+def _resize_image_for_glm(image, max_pixels: int):
+    if max_pixels <= 0:
+        return image
+    width, height = image.size
+    pixels = width * height
+    if pixels <= max_pixels:
+        return image
+    ratio = (max_pixels / float(pixels)) ** 0.5
+    new_width = max(64, int(width * ratio))
+    new_height = max(64, int(height * ratio))
+    try:
+        from PIL import Image
+
+        resample = Image.Resampling.LANCZOS
+    except Exception:
+        resample = None
+    if resample is not None:
+        return image.resize((new_width, new_height), resample)
+    return image.resize((new_width, new_height))
+
+
+def _run_glm_ocr(
+    input_path: str,
+    output_dir: str,
+    progress_file: str | None,
+    total_pages: int | None,
+    device: str,
+) -> dict:
+    try:
+        import torch
+        import pypdfium2 as pdfium
+        from PIL import Image
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+    except Exception as exc:
+        raise RuntimeError(
+            "GLM-OCR 의존성을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
+        ) from exc
+
+    model_id = os.environ.get("OCRA_GLM_MODEL", "zai-org/GLM-OCR")
+    prompt = os.environ.get("OCRA_GLM_PROMPT", "Text Recognition:")
+    max_new_tokens = int(os.environ.get("OCRA_GLM_MAX_TOKENS", "1024"))
+    scale = float(os.environ.get("OCRA_GLM_SCALE", str(200 / 72)))
+    max_pixels = int(os.environ.get("OCRA_GLM_MAX_PIXELS", str(1280 * 28 * 28)))
+
+    device_name, warning = _resolve_glm_device(device)
+    if device_name == "mps":
+        max_new_tokens = min(max_new_tokens, 768)
+        max_pixels = min(max_pixels, 1024 * 28 * 28)
+        if warning is None:
+            warning = "GLM-OCR MPS 메모리 사용량을 줄이기 위해 해상도/토큰을 자동 제한했습니다."
+
+    attn_impl = os.environ.get("OCRA_GLM_ATTN_IMPL", "eager" if device_name == "mps" else "sdpa")
+    model_dtype = torch.float16 if device_name == "mps" else "auto"
+    processor = AutoProcessor.from_pretrained(model_id)
+    model_instance = AutoModelForImageTextToText.from_pretrained(
+        pretrained_model_name_or_path=model_id,
+        torch_dtype=model_dtype,
+        attn_implementation=attn_impl,
+    ).to(device_name)
+    model_instance.eval()
+
+    pdf = pdfium.PdfDocument(input_path)
+    total = total_pages or len(pdf)
+    combined_md_parts: list[str] = []
+
+    for index in range(len(pdf)):
+        page = pdf[index]
+        image = page.render(scale=scale).to_pil()
+        if not isinstance(image, Image.Image):
+            image = Image.fromarray(image)
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        image = _resize_image_for_glm(image, max_pixels)
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ]
+        inputs = processor.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors="pt",
+        ).to(model_instance.device)
+        inputs.pop("token_type_ids", None)
+
+        try:
+            generated_ids = model_instance.generate(**inputs, max_new_tokens=max_new_tokens)
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            if (
+                device_name == "mps"
+                and ("invalid buffer size" in message or "out of memory" in message)
+            ):
+                device_name = "cpu"
+                model_instance = model_instance.to(device_name)
+                warning = "GLM-OCR MPS 메모리 부족으로 CPU로 자동 전환했습니다."
+                inputs = processor.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                ).to(model_instance.device)
+                inputs.pop("token_type_ids", None)
+                generated_ids = model_instance.generate(
+                    **inputs,
+                    max_new_tokens=min(max_new_tokens, 512),
+                )
+            else:
+                raise
+        output_text = processor.decode(
+            generated_ids[0][inputs["input_ids"].shape[1] :],
+            skip_special_tokens=True,
+        ).strip()
+        combined_md_parts.append(output_text)
+        _write_progress(progress_file, index + 1, total)
+
+    combined_md = "\n\n---\n\n".join(part for part in combined_md_parts if part)
+    combined_path = os.path.join(output_dir, "combined.md")
+    with open(combined_path, "w", encoding="utf-8") as handle:
+        handle.write(combined_md)
+    return {"markdown_path": combined_path, "markdown": combined_md, "warning": warning}
+
+
 def run_pipeline(input_path: str, output_dir: str, progress_file: str | None, total_pages: int | None) -> dict:
     device = os.environ.get("OCRA_DEVICE", "auto").lower()
     warning = None
@@ -357,6 +509,8 @@ def run_pipeline(input_path: str, output_dir: str, progress_file: str | None, to
     os.makedirs(output_dir, exist_ok=True)
     if backend == "mlx":
         return _run_mlx_ocr(input_path, output_dir, progress_file, total_pages)
+    if backend == "glm":
+        return _run_glm_ocr(input_path, output_dir, progress_file, total_pages, device)
     if backend == "paddle":
         pass
 

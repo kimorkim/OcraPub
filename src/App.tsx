@@ -29,7 +29,7 @@ export default function App() {
   const [inputMode, setInputMode] = useState<"pdf" | "md">("pdf");
   const [deviceMode, setDeviceMode] = useState<"auto" | "cpu" | "gpu">("auto");
   const [isMac, setIsMac] = useState(false);
-  const [backendMode, setBackendMode] = useState<"mlx" | "paddle">("paddle");
+  const [backendMode, setBackendMode] = useState<"mlx" | "paddle" | "glm">("paddle");
   const [pdfPath, setPdfPath] = useState<string | null>(null);
   const [mdSourcePath, setMdSourcePath] = useState<string | null>(null);
   const [markdown, setMarkdown] = useState("");
@@ -107,7 +107,7 @@ export default function App() {
 
   useEffect(() => {
     const stored = window.localStorage.getItem("ocra.backend");
-    if (stored === "mlx" || stored === "paddle") {
+    if (stored === "mlx" || stored === "paddle" || stored === "glm") {
       setBackendMode(stored);
       return;
     }
@@ -413,7 +413,11 @@ export default function App() {
           </div>
           <div className="chip-group">
             <div className="chip">
-              {backendMode === "mlx" ? "PaddleOCR-VL-1.5 (MLX)" : "PaddleOCR 문서 파서"}
+              {backendMode === "mlx"
+                ? "PaddleOCR-VL-1.5 (MLX)"
+                : backendMode === "glm"
+                  ? "GLM-OCR"
+                  : "PaddleOCR 문서 파서"}
             </div>
             <div className="chip">Local Runtime</div>
             <button type="button" className="icon-button" onClick={() => setShowSettings(true)}>
@@ -470,6 +474,16 @@ export default function App() {
                       }}
                     >
                       PaddleOCR 문서 파서
+                    </button>
+                    <button
+                      type="button"
+                      className={`toggle-button ${backendMode === "glm" ? "active" : ""}`}
+                      onClick={() => {
+                        setBackendMode("glm");
+                        window.localStorage.setItem("ocra.backend", "glm");
+                      }}
+                    >
+                      GLM-OCR
                     </button>
                   </div>
                 </div>
