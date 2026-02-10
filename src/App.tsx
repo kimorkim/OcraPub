@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { platform } from "@tauri-apps/plugin-os";
-import { confirm, open, save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import Button from "./components/Button";
 import Metric from "./components/Metric";
 import Panel from "./components/Panel";
@@ -25,11 +25,11 @@ type ProgressPayload = {
 };
 
 export default function App() {
+  const isTauri = typeof window !== "undefined" && Boolean((window as any).__TAURI__?.core);
   const [inputMode, setInputMode] = useState<"pdf" | "md">("pdf");
   const [deviceMode, setDeviceMode] = useState<"auto" | "cpu" | "gpu">("auto");
-  const [modelMode, setModelMode] = useState<"paddle" | "lighton">("paddle");
-  const [lightonForceCpu, setLightonForceCpu] = useState(true);
-  const [lightonExtractImages, setLightonExtractImages] = useState(false);
+  const [isMac, setIsMac] = useState(false);
+  const [backendMode, setBackendMode] = useState<"mlx" | "paddle">("paddle");
   const [pdfPath, setPdfPath] = useState<string | null>(null);
   const [mdSourcePath, setMdSourcePath] = useState<string | null>(null);
   const [markdown, setMarkdown] = useState("");
@@ -67,6 +67,9 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!isTauri) {
+      return;
+    }
     const unlistenPromise = listen<ProgressPayload>("ocr:progress", (event) => {
       setProgressStage(event.payload.stage);
       setProgressMessage(event.payload.message);
@@ -81,7 +84,7 @@ export default function App() {
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
     };
-  }, []);
+  }, [isTauri]);
 
   useEffect(() => {
     const stored = window.localStorage.getItem("ocra.splitByHr");
@@ -91,25 +94,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const stored = window.localStorage.getItem("ocra.model");
-    if (stored === "lighton") {
-      setModelMode("lighton");
+    if (!isTauri) {
+      setIsMac(false);
+      return;
     }
-  }, []);
+    platform()
+      .then((os) => setIsMac(os === "macos"))
+      .catch(() => {
+        setIsMac(false);
+      });
+  }, [isTauri]);
 
   useEffect(() => {
-    const stored = window.localStorage.getItem("ocra.lightonForceCpu");
-    if (stored === "false") {
-      setLightonForceCpu(false);
+    const stored = window.localStorage.getItem("ocra.backend");
+    if (stored === "mlx" || stored === "paddle") {
+      setBackendMode(stored);
+      return;
     }
-  }, []);
-
-  useEffect(() => {
-    const stored = window.localStorage.getItem("ocra.lightonExtractImages");
-    if (stored === "true") {
-      setLightonExtractImages(true);
-    }
-  }, []);
+    setBackendMode(isMac ? "mlx" : "paddle");
+  }, [isMac]);
 
   const formatDuration = (ms: number) => {
     const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -232,25 +235,6 @@ export default function App() {
       return;
     }
     let deviceForRun = deviceMode;
-    if (deviceMode === "gpu" && modelMode === "paddle") {
-      try {
-        const os = await platform();
-        if (os === "macos") {
-          const ok = await confirm(
-            "macOS는 CUDA GPU를 지원하지 않아 GPU 가속이 비활성화됩니다. CPU로 전환해 진행할까요?",
-            { title: "GPU 경고", kind: "warning" },
-          );
-          if (!ok) {
-            setStatus("변환 취소");
-            return;
-          }
-          deviceForRun = "cpu";
-          setWarning("GPU 가속이 macOS에서 지원되지 않아 CPU로 전환했습니다.");
-        }
-      } catch {
-        // ignore platform detection errors
-      }
-    }
     const target = await ensureMarkdownExportPath();
     if (!target) {
       return;
@@ -270,9 +254,7 @@ export default function App() {
           pdfPath,
           outputMarkdownPath: target,
           device: deviceForRun,
-          model: modelMode,
-          lightonForceCpu,
-          lightonExtractImages,
+          backend: backendMode,
         },
       });
       setMarkdown(result.markdown);
@@ -431,7 +413,7 @@ export default function App() {
           </div>
           <div className="chip-group">
             <div className="chip">
-              {modelMode === "lighton" ? "LightOnOCR-2-1B" : "PaddleOCR-VL-1.5"}
+              {backendMode === "mlx" ? "PaddleOCR-VL-1.5 (MLX)" : "PaddleOCR 문서 파서"}
             </div>
             <div className="chip">Local Runtime</div>
             <button type="button" className="icon-button" onClick={() => setShowSettings(true)}>
@@ -465,72 +447,32 @@ export default function App() {
               <div className="modal-body">
                 <div className="setting-row">
                   <div>
-                    <div className="setting-label">OCR 모델</div>
-                    <div className="setting-desc">기본은 PaddleOCR, 필요 시 LightOnOCR-2-1B로 전환합니다.</div>
+                    <div className="setting-label">OCR 백엔드</div>
+                    <div className="setting-desc">MLX 또는 Transformers 기반 OCR을 선택합니다.</div>
                   </div>
                   <div className="mode-toggle">
                     <button
                       type="button"
-                      className={`toggle-button ${modelMode === "paddle" ? "active" : ""}`}
+                      className={`toggle-button ${backendMode === "mlx" ? "active" : ""}`}
                       onClick={() => {
-                        setModelMode("paddle");
-                        window.localStorage.setItem("ocra.model", "paddle");
+                        setBackendMode("mlx");
+                        window.localStorage.setItem("ocra.backend", "mlx");
                       }}
                     >
-                      PaddleOCR
+                      MLX
                     </button>
                     <button
                       type="button"
-                      className={`toggle-button ${modelMode === "lighton" ? "active" : ""}`}
+                      className={`toggle-button ${backendMode === "paddle" ? "active" : ""}`}
                       onClick={() => {
-                        setModelMode("lighton");
-                        window.localStorage.setItem("ocra.model", "lighton");
+                        setBackendMode("paddle");
+                        window.localStorage.setItem("ocra.backend", "paddle");
                       }}
                     >
-                      LightOnOCR
+                      PaddleOCR 문서 파서
                     </button>
                   </div>
                 </div>
-                {modelMode === "lighton" ? (
-                  <div className="setting-row">
-                    <div>
-                      <div className="setting-label">이미지 추출</div>
-                      <div className="setting-desc">LightOn bbox 모델을 사용해 이미지를 추출합니다.</div>
-                    </div>
-                    <label className="switch">
-                      <input
-                        type="checkbox"
-                        checked={lightonExtractImages}
-                        onChange={(event) => {
-                          const next = event.target.checked;
-                          setLightonExtractImages(next);
-                          window.localStorage.setItem("ocra.lightonExtractImages", String(next));
-                        }}
-                      />
-                      <span className="slider" />
-                    </label>
-                  </div>
-                ) : null}
-                {modelMode === "lighton" ? (
-                  <div className="setting-row">
-                    <div>
-                      <div className="setting-label">LightOn MPS</div>
-                      <div className="setting-desc">MPS 불안정 이슈가 있어 기본은 CPU 고정입니다.</div>
-                    </div>
-                    <label className="switch">
-                      <input
-                        type="checkbox"
-                        checked={!lightonForceCpu}
-                        onChange={(event) => {
-                          const next = !event.target.checked;
-                          setLightonForceCpu(next);
-                          window.localStorage.setItem("ocra.lightonForceCpu", String(next));
-                        }}
-                      />
-                      <span className="slider" />
-                    </label>
-                  </div>
-                ) : null}
                 <div className="setting-row">
                   <div>
                     <div className="setting-label">XHTML 분할</div>

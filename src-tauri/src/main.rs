@@ -79,9 +79,7 @@ struct ConvertRequest {
     output_dir: Option<String>,
     output_markdown_path: Option<String>,
     device: Option<String>,
-    model: Option<String>,
-    lighton_force_cpu: Option<bool>,
-    lighton_extract_images: Option<bool>,
+    backend: Option<String>,
 }
 
 fn emit_progress(
@@ -178,18 +176,11 @@ async fn convert_pdf_to_markdown(
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let start = Instant::now();
-        let mut warning: Option<String> = None;
-        let mut effective_device = request
+        let warning: Option<String> = None;
+        let effective_device = request
             .device
             .clone()
             .unwrap_or_else(|| "auto".to_string());
-        if effective_device == "gpu" && cfg!(target_os = "macos") {
-            warning = Some(
-                "GPU 가속은 macOS에서 CUDA 미지원으로 사용할 수 없어 CPU로 전환합니다."
-                    .to_string(),
-            );
-            effective_device = "cpu".to_string();
-        }
 
         emit_progress(&app_handle, "prepare", "출력 위치 준비", 10, 0, None);
         let base_dir = match request.output_dir {
@@ -250,14 +241,8 @@ async fn convert_pdf_to_markdown(
             .arg(&result_json_path)
             .env("PYTHONUNBUFFERED", "1");
         cmd.env("OCRA_DEVICE", effective_device);
-        if let Some(model) = request.model.as_ref() {
-            cmd.env("OCRA_MODEL", model);
-        }
-        if request.lighton_force_cpu.unwrap_or(false) {
-            cmd.env("OCRA_LIGHTON_FORCE_CPU", "1");
-        }
-        if request.lighton_extract_images.unwrap_or(false) {
-            cmd.env("OCRA_LIGHTON_EXTRACT_IMAGES", "1");
+        if let Some(backend) = request.backend.as_ref() {
+            cmd.env("OCRA_BACKEND", backend);
         }
         if let Some(target_path) = request.output_markdown_path.as_ref() {
             if let Some(stem) = Path::new(target_path).file_stem().and_then(|value| value.to_str()) {

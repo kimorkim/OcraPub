@@ -1,8 +1,10 @@
 import argparse
+import ast
 import glob
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -110,69 +112,255 @@ def _rewrite_images(markdown: str, page_dir: str, output_dir: str, page_index: i
     return md
 
 
-def _extract_lighton_bboxes(text: str, image, output_dir: str, page_index: int) -> str:
-    image_dir_name = os.environ.get("OCRA_IMAGE_DIR_NAME", "imgs")
-    image_dir = os.path.join(output_dir, image_dir_name)
-    os.makedirs(image_dir, exist_ok=True)
-    width, height = image.size
-    cleaned = text.replace("`", "")
-    pattern = re.compile(r"!\[image\]\(image_(\d+)\.png\)\s*([0-9]+),([0-9]+),([0-9]+),([0-9]+)")
+def _load_mlx_model(model_id: str):
+    from mlx_vlm import load
 
-    def replace(match: re.Match) -> str:
-        idx = match.group(1)
-        x1, y1, x2, y2 = (int(match.group(i)) for i in range(2, 6))
-        x1 = max(0, min(width, int(x1 / 1000 * width)))
-        x2 = max(0, min(width, int(x2 / 1000 * width)))
-        y1 = max(0, min(height, int(y1 / 1000 * height)))
-        y2 = max(0, min(height, int(y2 / 1000 * height)))
-        if x2 <= x1 or y2 <= y1:
-            return ""
-        crop = image.crop((x1, y1, x2, y2))
-        file_name = f"p{page_index:04d}_img_{idx}.png"
-        file_path = os.path.join(image_dir, file_name)
-        try:
-            crop.save(file_path)
-        except Exception:
-            return ""
-        return f"![image]({image_dir_name}/{file_name})"
-
-    return pattern.sub(replace, cleaned)
+    loaded = load(model_id)
+    if isinstance(loaded, tuple) and len(loaded) >= 2:
+        return loaded[0], loaded[1]
+    if isinstance(loaded, dict) and "model" in loaded and "processor" in loaded:
+        return loaded["model"], loaded["processor"]
+    raise RuntimeError("mlx_vlm.load() 반환값 형식을 확인할 수 없습니다.")
 
 
-def _resolve_device_for_lighton(device: str, force_cpu: bool) -> tuple[str, str | None]:
+def _extract_generation_text(text: str) -> str:
+    if not text:
+        return ""
+    if "GenerationResult(" not in text:
+        return text
+    key = "text="
+    idx = text.find(key)
+    if idx == -1:
+        return text
+    rest = text[idx + len(key) :].lstrip()
+    if rest and rest[0] in ("'", '"'):
+        quote = rest[0]
+        escaped = False
+        end = None
+        for i in range(1, len(rest)):
+            ch = rest[i]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == quote:
+                end = i
+                break
+        if end is not None:
+            raw = rest[: end + 1]
+            try:
+                return ast.literal_eval(raw)
+            except Exception:
+                return rest[1:end]
+    for sep in (", token=", ", prompt_tokens=", ", generation_tokens=", ")"):
+        pos = rest.find(sep)
+        if pos != -1:
+            return rest[:pos].strip()
+    return rest.strip()
+
+
+def _is_dummy_text(text: str) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    lower = cleaned.lower()
+    if "quick brown fox jumps over the lazy dog" in lower:
+        return True
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if len(lines) >= 8 and len(set(lines)) == 1:
+        return True
+    return False
+
+
+def _cleanup_mlx_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    tex_count = cleaned.count("\\text{")
+    backslash_ratio = cleaned.count("\\") / max(1, len(cleaned))
+    if tex_count >= 8 or backslash_ratio > 0.08:
+        cleaned = cleaned.replace("\\text{", "").replace("{", " ").replace("}", " ")
+        cleaned = re.sub(r"\\s+", " ", cleaned).strip()
+        cleaned = re.sub(r"\\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    alnum_ratio = sum(ch.isalnum() for ch in cleaned) / max(1, len(cleaned))
+    if alnum_ratio < 0.2:
+        return ""
+    return cleaned
+
+
+def _mlx_generate_with_api(model, processor, prompt: str, image, max_tokens: int) -> str:
+    from mlx_vlm import generate
+
     try:
-        import torch
-    except Exception:
-        return "cpu", "torch가 설치되지 않아 CPU로 전환했습니다."
+        result = generate(
+            model,
+            processor,
+            prompt=prompt,
+            image=image,
+            max_tokens=max_tokens,
+            temperature=0.0,
+        )
+    except TypeError:
+        try:
+            result = generate(model, processor, prompt, image, max_tokens=max_tokens, temperature=0.0)
+        except TypeError:
+            result = generate(model, processor, prompt, image)
+    def normalize(value) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, dict) and "text" in value:
+            return str(value["text"])
+        if hasattr(value, "text"):
+            return str(getattr(value, "text"))
+        return str(value)
 
-    if force_cpu:
-        return "cpu", "LightOnOCR은 현재 MPS에서 불안정하여 CPU로 전환했습니다."
+    if isinstance(result, (list, tuple)):
+        return _extract_generation_text(normalize(result[0]) if result else "")
+    return _extract_generation_text(normalize(result))
 
-    if device == "cpu":
-        return "cpu", None
-    if device == "gpu":
-        if torch.backends.mps.is_available():
-            return "mps", None
-        if torch.cuda.is_available():
-            return "cuda", None
-        return "cpu", "GPU(MPS/CUDA) 사용 불가로 CPU로 전환했습니다."
-    if torch.backends.mps.is_available():
-        return "mps", None
-    if torch.cuda.is_available():
-        return "cuda", None
-    return "cpu", None
+
+def _mlx_generate_with_cli(image, model_id: str, prompt: str, max_tokens: int) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
+        image_path = handle.name
+        image.save(image_path)
+    try:
+        cmd = [
+            sys.executable,
+            "-m",
+            "mlx_vlm.generate",
+            "--model",
+            model_id,
+            "--max-tokens",
+            str(max_tokens),
+            "--temperature",
+            "0.0",
+            "--prompt",
+            prompt,
+            "--image",
+            image_path,
+        ]
+        output = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if output.returncode != 0:
+            raise RuntimeError(output.stderr.strip() or "mlx_vlm 실행 실패")
+        lines = [line.strip() for line in output.stdout.splitlines() if line.strip()]
+        last_line = lines[-1] if lines else ""
+        return _extract_generation_text(last_line)
+    finally:
+        try:
+            os.remove(image_path)
+        except Exception:
+            pass
+
+
+def _build_mlx_prompts(primary: str) -> list[str]:
+    candidates = [
+        primary,
+        "OCR:",
+        "OCR: Return plain text only. Preserve line breaks. Do not use LaTeX or markdown.",
+        "Extract all text from the image. Preserve line breaks. Output plain text only.",
+    ]
+    seen: set[str] = set()
+    prompts: list[str] = []
+    for item in candidates:
+        value = item.strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        prompts.append(value)
+    return prompts
+
+
+def _run_mlx_ocr(
+    input_path: str,
+    output_dir: str,
+    progress_file: str | None,
+    total_pages: int | None,
+) -> dict:
+    try:
+        import pypdfium2 as pdfium
+        from PIL import Image
+    except Exception as exc:
+        raise RuntimeError("mlx OCR 의존성을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요.") from exc
+
+    model_id = os.environ.get("OCRA_MLX_MODEL", "mlx-community/PaddleOCR-VL-1.5-bf16")
+    prompt = os.environ.get(
+        "OCRA_MLX_PROMPT",
+        "OCR: Return plain text only. Preserve line breaks. Do not use LaTeX or markdown.",
+    )
+    max_tokens = int(os.environ.get("OCRA_MLX_MAX_TOKENS", "1024"))
+    scale = float(os.environ.get("OCRA_MLX_SCALE", str(200 / 72)))
+    warning = None
+    pdf = pdfium.PdfDocument(input_path)
+    total = total_pages or len(pdf)
+    combined_md_parts: list[str] = []
+    model = processor = None
+    use_cli = False
+
+    try:
+        model, processor = _load_mlx_model(model_id)
+    except Exception as exc:
+        warning = f"mlx 모델 로드 실패로 CLI 방식으로 전환했습니다. ({exc})"
+        use_cli = True
+
+    for index in range(len(pdf)):
+        page = pdf[index]
+        image = page.render(scale=scale).to_pil()
+        if not isinstance(image, Image.Image):
+            image = Image.fromarray(image)
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+
+        text = ""
+        prompt_candidates = _build_mlx_prompts(prompt)
+        for candidate in prompt_candidates:
+            if use_cli:
+                text = _mlx_generate_with_cli(image, model_id, candidate, max_tokens)
+            else:
+                try:
+                    text = _mlx_generate_with_api(model, processor, candidate, image, max_tokens)
+                except Exception as exc:
+                    warning = f"mlx API 호출 실패로 CLI 방식으로 전환했습니다. ({exc})"
+                    use_cli = True
+                    text = _mlx_generate_with_cli(image, model_id, candidate, max_tokens)
+            text = _cleanup_mlx_text(text)
+            if not _is_dummy_text(text):
+                break
+        if warning is None and _is_dummy_text(text):
+            warning = "mlx OCR 결과가 반복 텍스트/빈 결과로 판단되어 품질이 낮을 수 있습니다."
+        combined_md_parts.append(text.strip())
+        _write_progress(progress_file, index + 1, total)
+
+    combined_md = "\n\n---\n\n".join(part for part in combined_md_parts if part)
+    combined_path = os.path.join(output_dir, "combined.md")
+    with open(combined_path, "w", encoding="utf-8") as handle:
+        handle.write(combined_md)
+
+    return {"markdown_path": combined_path, "markdown": combined_md, "warning": warning}
 
 
 def run_pipeline(input_path: str, output_dir: str, progress_file: str | None, total_pages: int | None) -> dict:
     device = os.environ.get("OCRA_DEVICE", "auto").lower()
-    model = os.environ.get("OCRA_MODEL", "paddle").lower()
-    force_lighton_cpu = os.environ.get("OCRA_LIGHTON_FORCE_CPU", "0") == "1"
-    extract_images = os.environ.get("OCRA_LIGHTON_EXTRACT_IMAGES", "0") == "1"
     warning = None
+    is_macos = sys.platform == "darwin"
+    backend = os.environ.get("OCRA_BACKEND")
+    if not backend:
+        backend = "mlx" if is_macos else "paddle"
     cpu_threads = os.environ.get("OCRA_CPU_THREADS")
     if not cpu_threads:
         count = os.cpu_count() or 4
         cpu_threads = str(max(2, count))
+    os.makedirs(output_dir, exist_ok=True)
+    if backend == "mlx":
+        return _run_mlx_ocr(input_path, output_dir, progress_file, total_pages)
+    if backend == "paddle":
+        pass
+
     if device in ("cpu", "auto"):
         os.environ.setdefault("OMP_NUM_THREADS", cpu_threads)
         os.environ.setdefault("MKL_NUM_THREADS", cpu_threads)
@@ -199,82 +387,6 @@ def run_pipeline(input_path: str, output_dir: str, progress_file: str | None, to
         os.environ["FLAGS_use_gpu"] = "0"
         os.environ["PADDLEOCR_USE_GPU"] = "0"
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    os.makedirs(output_dir, exist_ok=True)
-
-    if model == "lighton":
-        try:
-            import torch
-            import pypdfium2 as pdfium
-            from PIL import Image
-            from transformers import LightOnOcrForConditionalGeneration, LightOnOcrProcessor
-        except Exception as exc:
-            raise RuntimeError(
-                "LightOnOCR 의존성을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
-            ) from exc
-
-        device_name, device_warning = _resolve_device_for_lighton(device, force_lighton_cpu)
-        if device_warning:
-            warning = device_warning
-
-        dtype = torch.float32 if device_name == "mps" or device_name == "cpu" else torch.bfloat16
-        model_path = "lightonai/LightOnOCR-2-1B-bbox" if extract_images else "lightonai/LightOnOCR-2-1B"
-        processor = LightOnOcrProcessor.from_pretrained(model_path)
-        model_instance = (
-            LightOnOcrForConditionalGeneration.from_pretrained(model_path, torch_dtype=dtype)
-            .to(device_name)
-            .eval()
-        )
-
-        pdf = pdfium.PdfDocument(input_path)
-        total = total_pages or len(pdf)
-        combined_md_parts: list[str] = []
-        scale = 200 / 72
-
-        for index in range(len(pdf)):
-            page = pdf[index]
-            image = page.render(scale=scale).to_pil()
-            if not isinstance(image, Image.Image):
-                image = Image.fromarray(image)
-
-            messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "image": image},
-                    ],
-                }
-            ]
-            inputs = processor.apply_chat_template(
-                messages,
-                add_generation_prompt=True,
-                tokenize=True,
-                return_dict=True,
-                return_tensors="pt",
-            )
-            processed_inputs = {}
-            for key, value in inputs.items():
-                if hasattr(value, "dtype"):
-                    if getattr(value, "is_floating_point", lambda: False)():
-                        processed_inputs[key] = value.to(device=device_name, dtype=dtype)
-                    else:
-                        processed_inputs[key] = value.to(device=device_name)
-                else:
-                    processed_inputs[key] = value
-            inputs = processed_inputs
-            outputs = model_instance.generate(**inputs, max_new_tokens=2048)
-            generated_ids = outputs[0, inputs["input_ids"].shape[1]:]
-            text = processor.decode(generated_ids, skip_special_tokens=True)
-            if extract_images:
-                text = _extract_lighton_bboxes(text, image, output_dir, index)
-            combined_md_parts.append(text.strip())
-            _write_progress(progress_file, index + 1, total)
-
-        combined_md = "\n\n---\n\n".join(part for part in combined_md_parts if part)
-        combined_path = os.path.join(output_dir, "combined.md")
-        with open(combined_path, "w", encoding="utf-8") as handle:
-            handle.write(combined_md)
-
-        return {"markdown_path": combined_path, "markdown": combined_md, "warning": warning}
 
     try:
         from paddleocr import PaddleOCRVL

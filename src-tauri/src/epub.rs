@@ -26,30 +26,6 @@ fn extract_markdown_images(markdown: &str) -> Vec<String> {
     results
 }
 
-fn extract_html_images(html: &str) -> Vec<String> {
-    let mut results = Vec::new();
-    let mut index = 0;
-    while let Some(found) = html[index..].find("src=") {
-        let pos = index + found + 4;
-        let quote = html[pos..].chars().next().unwrap_or('"');
-        if quote != '"' && quote != '\'' {
-            index = pos + 1;
-            continue;
-        }
-        let start = pos + 1;
-        if let Some(end) = html[start..].find(quote) {
-            let raw = html[start..start + end].trim().to_string();
-            if !raw.is_empty() {
-                results.push(raw);
-            }
-            index = start + end + 1;
-        } else {
-            break;
-        }
-    }
-    results
-}
-
 fn normalize_src(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('<').trim_matches('>');
     if trimmed.is_empty() {
@@ -127,7 +103,7 @@ pub fn markdown_to_epub(
         .map_err(|e| e.to_string())?;
     builder.metadata("title", title).map_err(|e| e.to_string())?;
 
-    let mut image_sources = extract_markdown_images(markdown);
+    let image_sources = extract_markdown_images(markdown);
 
     let mut seen = HashSet::new();
     let mut mapping = HashMap::new();
