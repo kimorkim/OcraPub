@@ -80,6 +80,7 @@ struct ConvertRequest {
     output_markdown_path: Option<String>,
     device: Option<String>,
     backend: Option<String>,
+    glm_api_key: Option<String>,
 }
 
 fn emit_progress(
@@ -243,6 +244,11 @@ async fn convert_pdf_to_markdown(
         cmd.env("OCRA_DEVICE", effective_device);
         if let Some(backend) = request.backend.as_ref() {
             cmd.env("OCRA_BACKEND", backend);
+        }
+        if let Some(glm_api_key) = request.glm_api_key.as_ref() {
+            if !glm_api_key.trim().is_empty() {
+                cmd.env("OCRA_GLM_API_KEY", glm_api_key.trim());
+            }
         }
         if let Some(target_path) = request.output_markdown_path.as_ref() {
             if let Some(stem) = Path::new(target_path).file_stem().and_then(|value| value.to_str()) {

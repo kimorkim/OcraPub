@@ -7,7 +7,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
+from urllib.request import urlopen
 
 
 def _write_progress(path: str | None, page: int, total: int) -> None:
@@ -343,48 +345,6 @@ def _run_mlx_ocr(
     return {"markdown_path": combined_path, "markdown": combined_md, "warning": warning}
 
 
-def _resolve_glm_device(device: str) -> tuple[str, str | None]:
-    try:
-        import torch
-    except Exception:
-        return "cpu", "torch가 설치되지 않아 CPU로 전환했습니다."
-
-    if device == "cpu":
-        return "cpu", None
-    if device == "gpu":
-        if torch.cuda.is_available():
-            return "cuda", None
-        if torch.backends.mps.is_available():
-            return "mps", None
-        return "cpu", "GPU(MPS/CUDA) 사용 불가로 CPU로 전환했습니다."
-    if torch.cuda.is_available():
-        return "cuda", None
-    if torch.backends.mps.is_available():
-        return "mps", None
-    return "cpu", None
-
-
-def _resize_image_for_glm(image, max_pixels: int):
-    if max_pixels <= 0:
-        return image
-    width, height = image.size
-    pixels = width * height
-    if pixels <= max_pixels:
-        return image
-    ratio = (max_pixels / float(pixels)) ** 0.5
-    new_width = max(64, int(width * ratio))
-    new_height = max(64, int(height * ratio))
-    try:
-        from PIL import Image
-
-        resample = Image.Resampling.LANCZOS
-    except Exception:
-        resample = None
-    if resample is not None:
-        return image.resize((new_width, new_height), resample)
-    return image.resize((new_width, new_height))
-
-
 def _run_glm_ocr(
     input_path: str,
     output_dir: str,
@@ -393,42 +353,130 @@ def _run_glm_ocr(
     device: str,
 ) -> dict:
     try:
-        import torch
         import pypdfium2 as pdfium
         from PIL import Image
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+        from glmocr import parse
     except Exception as exc:
         raise RuntimeError(
-            "GLM-OCR 의존성을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
+            "GLM-OCR SDK 의존성을 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
         ) from exc
 
-    model_id = os.environ.get("OCRA_GLM_MODEL", "zai-org/GLM-OCR")
-    prompt = os.environ.get("OCRA_GLM_PROMPT", "Text Recognition:")
-    max_new_tokens = int(os.environ.get("OCRA_GLM_MAX_TOKENS", "1024"))
+    _ = device  # SDK 파이프라인은 자체 설정/서버 구성 사용
     scale = float(os.environ.get("OCRA_GLM_SCALE", str(200 / 72)))
-    max_pixels = int(os.environ.get("OCRA_GLM_MAX_PIXELS", str(1280 * 28 * 28)))
+    mode_env = os.environ.get("OCRA_GLM_MODE", "auto").strip().lower()
+    api_key = os.environ.get("OCRA_GLM_API_KEY") or os.environ.get("GLMOCR_API_KEY")
+    api_url = os.environ.get("OCRA_GLM_API_URL")
+    glm_model = os.environ.get("OCRA_GLM_MODEL", "glm-ocr")
+    timeout = int(os.environ.get("OCRA_GLM_TIMEOUT", "300"))
+    enable_layout = os.environ.get("OCRA_GLM_ENABLE_LAYOUT", "1") != "0"
+    if mode_env not in ("auto", "maas", "selfhosted"):
+        mode_env = "auto"
+    mode = "maas" if mode_env == "auto" and api_key else ("selfhosted" if mode_env == "auto" else mode_env)
+    warning = None
 
-    device_name, warning = _resolve_glm_device(device)
-    if device_name == "mps":
-        max_new_tokens = min(max_new_tokens, 768)
-        max_pixels = min(max_pixels, 1024 * 28 * 28)
-        if warning is None:
-            warning = "GLM-OCR MPS 메모리 사용량을 줄이기 위해 해상도/토큰을 자동 제한했습니다."
+    def run_local_glm_fallback(images: list[str]) -> str:
+        try:
+            import torch
+            from PIL import Image
+            from transformers import AutoModelForImageTextToText, AutoProcessor
+        except Exception as exc:
+            raise RuntimeError(
+                "GLM 로컬 폴백(Transformers) 의존성을 불러오지 못했습니다. "
+                "requirements.txt 설치 여부를 확인하세요."
+            ) from exc
 
-    attn_impl = os.environ.get("OCRA_GLM_ATTN_IMPL", "eager" if device_name == "mps" else "sdpa")
-    model_dtype = torch.float16 if device_name == "mps" else "auto"
-    processor = AutoProcessor.from_pretrained(model_id)
-    model_instance = AutoModelForImageTextToText.from_pretrained(
-        pretrained_model_name_or_path=model_id,
-        torch_dtype=model_dtype,
-        attn_implementation=attn_impl,
-    ).to(device_name)
-    model_instance.eval()
+        model_id = os.environ.get("OCRA_GLM_FALLBACK_MODEL", "zai-org/GLM-OCR")
+        local_prompt = os.environ.get("OCRA_GLM_FALLBACK_PROMPT", "Text Recognition:")
+        local_max_tokens = int(os.environ.get("OCRA_GLM_FALLBACK_MAX_TOKENS", "512"))
+        local_max_pixels = int(os.environ.get("OCRA_GLM_FALLBACK_MAX_PIXELS", str(896 * 896)))
+
+        requested = (device or "auto").lower()
+        if requested == "gpu":
+            if torch.cuda.is_available():
+                local_device = "cuda"
+            elif torch.backends.mps.is_available():
+                local_device = "mps"
+            else:
+                local_device = "cpu"
+        elif requested == "cpu":
+            local_device = "cpu"
+        else:
+            local_device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        if local_device == "mps":
+            # GLM은 MPS에서 메모리 급등이 잦아 CPU로 강제.
+            local_device = "cpu"
+
+        processor = AutoProcessor.from_pretrained(model_id)
+        model_instance = AutoModelForImageTextToText.from_pretrained(
+            pretrained_model_name_or_path=model_id,
+            torch_dtype="auto",
+        ).to(local_device)
+        model_instance.eval()
+
+        pages: list[str] = []
+        for idx, image_path in enumerate(images, start=1):
+            image = Image.open(image_path).convert("RGB")
+            width, height = image.size
+            if width * height > local_max_pixels:
+                ratio = (local_max_pixels / float(width * height)) ** 0.5
+                new_size = (max(64, int(width * ratio)), max(64, int(height * ratio)))
+                image = image.resize(new_size)
+
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": image},
+                        {"type": "text", "text": local_prompt},
+                    ],
+                }
+            ]
+            inputs = processor.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=True,
+                return_tensors="pt",
+            ).to(model_instance.device)
+            inputs.pop("token_type_ids", None)
+            generated_ids = model_instance.generate(**inputs, max_new_tokens=local_max_tokens)
+            text = processor.decode(
+                generated_ids[0][inputs["input_ids"].shape[1] :],
+                skip_special_tokens=True,
+            ).strip()
+            if text:
+                pages.append(text)
+            _write_progress(progress_file, idx, total)
+        return "\n\n---\n\n".join(pages)
+
+    def endpoint_ready(url: str) -> bool:
+        try:
+            with urlopen(url, timeout=2) as resp:
+                return 200 <= getattr(resp, "status", 200) < 500
+        except Exception:
+            return False
+
+    def ensure_ollama_server() -> bool:
+        if endpoint_ready("http://127.0.0.1:11434"):
+            return True
+        try:
+            subprocess.Popen(
+                ["ollama", "serve"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            return False
+        for _ in range(20):
+            if endpoint_ready("http://127.0.0.1:11434"):
+                return True
+            time.sleep(0.5)
+        return False
 
     pdf = pdfium.PdfDocument(input_path)
     total = total_pages or len(pdf)
-    combined_md_parts: list[str] = []
-
+    page_images: list[str] = []
     for index in range(len(pdf)):
         page = pdf[index]
         image = page.render(scale=scale).to_pil()
@@ -436,59 +484,126 @@ def _run_glm_ocr(
             image = Image.fromarray(image)
         if image.mode != "RGB":
             image = image.convert("RGB")
-        image = _resize_image_for_glm(image, max_pixels)
-
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": image},
-                    {"type": "text", "text": prompt},
-                ],
-            }
-        ]
-        inputs = processor.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            return_dict=True,
-            return_tensors="pt",
-        ).to(model_instance.device)
-        inputs.pop("token_type_ids", None)
-
-        try:
-            generated_ids = model_instance.generate(**inputs, max_new_tokens=max_new_tokens)
-        except RuntimeError as exc:
-            message = str(exc).lower()
-            if (
-                device_name == "mps"
-                and ("invalid buffer size" in message or "out of memory" in message)
-            ):
-                device_name = "cpu"
-                model_instance = model_instance.to(device_name)
-                warning = "GLM-OCR MPS 메모리 부족으로 CPU로 자동 전환했습니다."
-                inputs = processor.apply_chat_template(
-                    messages,
-                    tokenize=True,
-                    add_generation_prompt=True,
-                    return_dict=True,
-                    return_tensors="pt",
-                ).to(model_instance.device)
-                inputs.pop("token_type_ids", None)
-                generated_ids = model_instance.generate(
-                    **inputs,
-                    max_new_tokens=min(max_new_tokens, 512),
-                )
-            else:
-                raise
-        output_text = processor.decode(
-            generated_ids[0][inputs["input_ids"].shape[1] :],
-            skip_special_tokens=True,
-        ).strip()
-        combined_md_parts.append(output_text)
+        page_path = os.path.join(output_dir, f"glm_page_{index + 1:04d}.png")
+        image.save(page_path)
+        page_images.append(page_path)
         _write_progress(progress_file, index + 1, total)
 
-    combined_md = "\n\n---\n\n".join(part for part in combined_md_parts if part)
+    try:
+        result = parse(
+            page_images,
+            mode=mode,
+            api_key=api_key,
+            api_url=api_url,
+            model=glm_model,
+            timeout=timeout,
+            enable_layout=enable_layout,
+        )
+    except Exception as exc:
+        exc_text = str(exc)
+        if "Failed to connect to API server" in exc_text:
+            if mode == "selfhosted":
+                ollama_ready = ensure_ollama_server()
+                if ollama_ready:
+                    try:
+                        result = parse(
+                            page_images,
+                            mode="selfhosted",
+                            api_url=os.environ.get(
+                                "OCRA_GLM_OLLAMA_API_URL", "http://127.0.0.1:11434/v1/chat/completions"
+                            ),
+                            model=os.environ.get("OCRA_GLM_OLLAMA_MODEL", "glm-ocr"),
+                            timeout=timeout,
+                            enable_layout=enable_layout,
+                        )
+                        warning = "GLM 로컬 API 서버(8080) 미연결로 Ollama 자동 폴백을 사용했습니다."
+                    except Exception as inner:
+                        try:
+                            combined_md = run_local_glm_fallback(page_images)
+                            for page_path in page_images:
+                                try:
+                                    os.remove(page_path)
+                                except Exception:
+                                    pass
+                            combined_path = os.path.join(output_dir, "combined.md")
+                            with open(combined_path, "w", encoding="utf-8") as handle:
+                                handle.write(combined_md)
+                            return {
+                                "markdown_path": combined_path,
+                                "markdown": combined_md,
+                                "warning": "GLM SDK/Ollama 연결 실패로 로컬 Transformers 폴백을 사용했습니다.",
+                            }
+                        except Exception as fallback_exc:
+                            raise RuntimeError(
+                                "GLM self-hosted 모드 연결 실패: vLLM/SGLang 서버(127.0.0.1:8080) 또는 "
+                                "Ollama(glm-ocr) 실행 상태를 확인하세요. "
+                                f"(원인: {inner}; 로컬 폴백 실패: {fallback_exc})"
+                            ) from fallback_exc
+                else:
+                    try:
+                        combined_md = run_local_glm_fallback(page_images)
+                        for page_path in page_images:
+                            try:
+                                os.remove(page_path)
+                            except Exception:
+                                pass
+                        combined_path = os.path.join(output_dir, "combined.md")
+                        with open(combined_path, "w", encoding="utf-8") as handle:
+                            handle.write(combined_md)
+                        return {
+                            "markdown_path": combined_path,
+                            "markdown": combined_md,
+                            "warning": "GLM API 서버/Ollama 연결 실패로 로컬 Transformers 폴백을 사용했습니다.",
+                        }
+                    except Exception as fallback_exc:
+                        raise RuntimeError(
+                            "GLM self-hosted 모드 연결 실패: 127.0.0.1:8080 서버가 없고, "
+                            "Ollama 자동 기동에도 실패했습니다. "
+                            "OCRA_GLM_API_KEY를 설정해 MaaS를 사용하거나 로컬 서버를 실행하세요. "
+                            f"(로컬 폴백 실패: {fallback_exc})"
+                        ) from fallback_exc
+            else:
+                raise RuntimeError(
+                    "GLM MaaS 모드 연결 실패: OCRA_GLM_API_KEY/GLMOCR_API_KEY 값과 "
+                    f"네트워크 접근을 확인하세요. ({exc_text})"
+                ) from exc
+        raise RuntimeError(
+            f"GLM-OCR SDK 파이프라인 실행에 실패했습니다. SDK 설정(config.yaml/API 서버) 상태를 확인하세요. ({exc_text})"
+        ) from exc
+
+    def collect_markdown(item, idx: int) -> str:
+        markdown_attr = getattr(item, "markdown_result", None)
+        if isinstance(markdown_attr, str) and markdown_attr.strip():
+            return markdown_attr.strip()
+        glm_out_dir = os.path.join(output_dir, f"glmocr_output_{idx:04d}")
+        os.makedirs(glm_out_dir, exist_ok=True)
+        try:
+            item.save(output_dir=glm_out_dir)
+            md_path = os.path.join(glm_out_dir, "result.md")
+            if os.path.exists(md_path):
+                with open(md_path, "r", encoding="utf-8") as handle:
+                    return handle.read().strip()
+        except Exception:
+            pass
+        return ""
+
+    if isinstance(result, list):
+        parts = [collect_markdown(item, idx + 1) for idx, item in enumerate(result)]
+        combined_md = "\n\n---\n\n".join(part for part in parts if part.strip())
+    else:
+        combined_md = collect_markdown(result, 1)
+    if not combined_md:
+        warning = (
+            "GLM-OCR SDK 결과에서 Markdown을 찾지 못했습니다. "
+            "MaaS API 키 또는 로컬 vLLM/SGLang 서버 설정을 확인하세요."
+        )
+
+    for page_path in page_images:
+        try:
+            os.remove(page_path)
+        except Exception:
+            pass
+
     combined_path = os.path.join(output_dir, "combined.md")
     with open(combined_path, "w", encoding="utf-8") as handle:
         handle.write(combined_md)

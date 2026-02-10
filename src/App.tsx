@@ -30,6 +30,7 @@ export default function App() {
   const [deviceMode, setDeviceMode] = useState<"auto" | "cpu" | "gpu">("auto");
   const [isMac, setIsMac] = useState(false);
   const [backendMode, setBackendMode] = useState<"mlx" | "paddle" | "glm">("paddle");
+  const [glmApiKey, setGlmApiKey] = useState("");
   const [pdfPath, setPdfPath] = useState<string | null>(null);
   const [mdSourcePath, setMdSourcePath] = useState<string | null>(null);
   const [markdown, setMarkdown] = useState("");
@@ -113,6 +114,13 @@ export default function App() {
     }
     setBackendMode(isMac ? "mlx" : "paddle");
   }, [isMac]);
+
+  useEffect(() => {
+    const stored = window.localStorage.getItem("ocra.glmApiKey");
+    if (stored) {
+      setGlmApiKey(stored);
+    }
+  }, []);
 
   const formatDuration = (ms: number) => {
     const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -255,6 +263,7 @@ export default function App() {
           outputMarkdownPath: target,
           device: deviceForRun,
           backend: backendMode,
+          glmApiKey: glmApiKey.trim() || null,
         },
       });
       setMarkdown(result.markdown);
@@ -416,7 +425,7 @@ export default function App() {
               {backendMode === "mlx"
                 ? "PaddleOCR-VL-1.5 (MLX)"
                 : backendMode === "glm"
-                  ? "GLM-OCR"
+                  ? "GLM-OCR (SDK)"
                   : "PaddleOCR 문서 파서"}
             </div>
             <div className="chip">Local Runtime</div>
@@ -452,7 +461,7 @@ export default function App() {
                 <div className="setting-row">
                   <div>
                     <div className="setting-label">OCR 백엔드</div>
-                    <div className="setting-desc">MLX 또는 PaddleOCR 문서 파서를 선택합니다.</div>
+                    <div className="setting-desc">MLX, PaddleOCR 문서 파서, GLM-OCR SDK를 선택합니다.</div>
                   </div>
                   <div className="mode-toggle">
                     <button
@@ -483,10 +492,31 @@ export default function App() {
                         window.localStorage.setItem("ocra.backend", "glm");
                       }}
                     >
-                      GLM-OCR
+                      GLM-OCR (SDK)
                     </button>
                   </div>
                 </div>
+                {backendMode === "glm" ? (
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-label">GLM API Key (선택)</div>
+                      <div className="setting-desc">
+                        입력 시 MaaS 우선 사용, 비어 있으면 로컬 서버 자동 시도(Ollama).
+                      </div>
+                    </div>
+                    <input
+                      type="password"
+                      className="input"
+                      value={glmApiKey}
+                      placeholder="sk-..."
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        setGlmApiKey(next);
+                        window.localStorage.setItem("ocra.glmApiKey", next);
+                      }}
+                    />
+                  </div>
+                ) : null}
                 <div className="setting-row">
                   <div>
                     <div className="setting-label">XHTML 분할</div>
