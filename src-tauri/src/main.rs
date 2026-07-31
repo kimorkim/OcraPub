@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
@@ -242,6 +242,13 @@ fn parse_script_result(output: &std::process::Output) -> Result<ScriptResult, St
         .map_err(|e| format!("OCR 출력 파싱 실패: {e}. stdout: {stdout} stderr: {stderr}"))
 }
 
+fn read_child_stderr(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => format!("Unable to read OCR stderr: {error}"),
+    }
+}
+
 #[tauri::command]
 async fn detect_ocr_runtime(
     app: tauri::AppHandle,
@@ -284,9 +291,11 @@ fn get_pdf_page_count(path: &Path) -> Result<usize, String> {
 
 #[derive(Deserialize)]
 struct ProgressFile {
-    page: u32,
-    total: u32,
+    stage: Option<String>,
+    page: Option<u32>,
+    total: Option<u32>,
     message: Option<String>,
+    progress: Option<u8>,
 }
 
 fn read_progress_file(path: &Path) -> Option<ProgressFile> {
@@ -351,6 +360,7 @@ async fn convert_pdf_to_markdown(
             let total_pages = get_pdf_page_count(Path::new(&request.pdf_path)).unwrap_or(0);
             let progress_file = run_dir.join("progress.json");
             let result_json_path = run_dir.join("result.json");
+            let stderr_path = run_dir.join("stderr.log");
 
             let file_bytes = fs::metadata(&request.pdf_path)
                 .map(|meta| meta.len())
@@ -384,7 +394,10 @@ async fn convert_pdf_to_markdown(
                 .env(
                     "OCRA_RUNTIME_OPTIONS",
                     serde_json::to_string(&request.runtime_options).map_err(|e| e.to_string())?,
-                );
+                )
+                .stderr(Stdio::from(
+                    fs::File::create(&stderr_path).map_err(|e| e.to_string())?,
+                ));
 
             let mut child = cmd.spawn().map_err(|e| e.to_string())?;
             loop {
@@ -392,30 +405,44 @@ async fn convert_pdf_to_markdown(
                     break;
                 }
                 if let Some(progress) = read_progress_file(&progress_file) {
-                    let pct = if progress.total > 0 {
-                        (progress.page as f64 / progress.total as f64 * 100.0).min(99.0)
+                    if let (Some(page), Some(total)) = (progress.page, progress.total) {
+                        let pct = if total > 0 {
+                            (page as f64 / total as f64 * 100.0).min(99.0)
+                        } else {
+                            0.0
+                        };
+                        let eta = if page > 0 && total > 0 {
+                            let elapsed = start.elapsed().as_secs_f64();
+                            let remaining = total.saturating_sub(page) as f64;
+                            Some((elapsed / page as f64 * remaining).round() as u64)
+                        } else {
+                            None
+                        };
+                        let message = progress
+                            .message
+                            .unwrap_or_else(|| format!("페이지 {page}/{total}"));
+                        emit_progress(
+                            &app_handle,
+                            &request.job_id,
+                            "ocr",
+                            &message,
+                            pct.round() as u8,
+                            start.elapsed().as_secs(),
+                            eta,
+                        );
                     } else {
-                        0.0
-                    };
-                    let eta = if progress.page > 0 && progress.total > 0 {
-                        let elapsed = start.elapsed().as_secs_f64();
-                        let remaining = progress.total.saturating_sub(progress.page) as f64;
-                        Some((elapsed / progress.page as f64 * remaining).round() as u64)
-                    } else {
-                        None
-                    };
-                    let message = progress
-                        .message
-                        .unwrap_or_else(|| format!("페이지 {}/{}", progress.page, progress.total));
-                    emit_progress(
-                        &app_handle,
-                        &request.job_id,
-                        "ocr",
-                        &message,
-                        pct.round() as u8,
-                        start.elapsed().as_secs(),
-                        eta,
-                    );
+                        let stage = progress.stage.unwrap_or_else(|| "ocr".to_string());
+                        let message = progress.message.unwrap_or_else(|| "OCR 실행 중".to_string());
+                        emit_progress(
+                            &app_handle,
+                            &request.job_id,
+                            &stage,
+                            &message,
+                            progress.progress.unwrap_or(0),
+                            start.elapsed().as_secs(),
+                            None,
+                        );
+                    }
                 } else {
                     let elapsed = start.elapsed().as_secs_f64();
                     let pct = (elapsed / expected_seconds * 90.0 + 5.0).clamp(5.0, 90.0);
@@ -436,7 +463,7 @@ async fn convert_pdf_to_markdown(
             if !output.status.success() {
                 return Err(format!(
                     "OCR 실행 실패: {}",
-                    String::from_utf8_lossy(&output.stderr)
+                    read_child_stderr(&stderr_path)
                 ));
             }
 
@@ -707,6 +734,49 @@ mod tests {
         .is_err());
         assert_eq!(fs::read_to_string(&staged_markdown).unwrap(), "keep");
         assert!(!final_markdown.exists());
+
+        fs::remove_dir_all(&test_dir).unwrap();
+    }
+
+    #[test]
+    fn parses_model_progress_and_emits_a_job_scoped_zero_percent_event() {
+        let progress: ProgressFile =
+            serde_json::from_str(r#"{"stage":"model","message":"Preparing model","progress":0}"#)
+                .unwrap();
+        assert_eq!(progress.stage.as_deref(), Some("model"));
+        assert_eq!(progress.progress, Some(0));
+        assert_eq!(progress.page, None);
+        let event = serde_json::to_value(ProgressPayload {
+            job_id: "job-1",
+            stage: "model",
+            message: "Preparing model",
+            progress: 0,
+            elapsed_seconds: 3,
+            eta_seconds: None,
+        })
+        .unwrap();
+        assert_eq!(event["jobId"], "job-1");
+        assert_eq!(event["stage"], "model");
+        assert_eq!(event["progress"], 0);
+    }
+
+    #[test]
+    fn reads_file_backed_child_stderr() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "ocra-stderr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&test_dir).unwrap();
+        let stderr_path = test_dir.join("stderr.log");
+        fs::write(&stderr_path, "pipeline failed").unwrap();
+
+        assert_eq!(read_child_stderr(&stderr_path), "pipeline failed");
+        fs::write(&stderr_path, b"pipeline failed: \xff").unwrap();
+        assert_eq!(read_child_stderr(&stderr_path), "pipeline failed: �");
 
         fs::remove_dir_all(&test_dir).unwrap();
     }

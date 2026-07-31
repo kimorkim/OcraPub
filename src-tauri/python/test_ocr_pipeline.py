@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -110,6 +111,19 @@ class RuntimeSelectionTests(unittest.TestCase):
 
 
 class PipelineConfigurationTests(unittest.TestCase):
+    def test_constructor_uses_pipeline_version_without_model_name(self):
+        captured = {}
+
+        class PaddleOCRVL:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        with patch.dict(sys.modules, {"paddleocr": SimpleNamespace(PaddleOCRVL=PaddleOCRVL)}):
+            ocr_pipeline._create_pipeline(ocr_pipeline.RuntimeInfo("cpu", "CPU"), {})
+
+        self.assertEqual(captured["pipeline_version"], "v1.6")
+        self.assertNotIn("model_name", captured)
+
     def test_mlx_uses_official_server_contract(self):
         kwargs = ocr_pipeline.pipeline_kwargs(
             ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"),

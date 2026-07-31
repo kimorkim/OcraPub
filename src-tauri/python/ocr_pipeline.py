@@ -291,7 +291,7 @@ def _create_pipeline(runtime: RuntimeInfo, options: dict):
         raise RuntimeError(
             "PaddleOCR 패키지를 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
         ) from exc
-    return PaddleOCRVL(model_name=MODEL_NAME, **pipeline_kwargs(runtime, options))
+    return PaddleOCRVL(**pipeline_kwargs(runtime, options))
 
 
 def _run_pipeline_attempt(

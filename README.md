@@ -5,8 +5,7 @@ Tauri v2 기반으로 동작하며, OCR은 Python 파이프라인을 통해 실�
 
 ## 주요 기능
 
-- PDF → Markdown 변환 (PaddleOCR-VL-1.5 기본)
-- LightOnOCR-2-1B 선택 지원 및 이미지 추출 옵션
+- PDF → Markdown 변환 (PaddleOCR-VL-1.6)
 - Markdown → EPUB 변환
 - 페이지 단위 OCR 진행률 표시 및 ETA 제공
 - Markdown `---` 기준 XHTML 분할 옵션
@@ -48,7 +47,7 @@ Use these upstream references for model and pipeline details: [PaddleOCR-VL-1.6 
 - React + TypeScript + Vite
 - Rust (Tauri backend)
 - Python OCR 파이프라인
-- PaddleOCR / LightOnOCR
+- PaddleOCR-VL-1.6
 
 ## 라이선스
 
