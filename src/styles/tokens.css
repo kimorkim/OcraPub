@@ -26,6 +26,9 @@
     --surface-muted: #22262f;
     --text: #eef1f6;
     --text-muted: #a8b0bf;
+    --success: #54c69b;
+    --warning: #f0ad4e;
+    --danger: #ff7b88;
     --border: #343944;
     --focus: #8fa0ff;
   }
