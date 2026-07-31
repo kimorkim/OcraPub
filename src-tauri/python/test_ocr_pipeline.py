@@ -81,6 +81,27 @@ class PipelineConfigurationTests(unittest.TestCase):
 
 
 class VlmServerTests(unittest.TestCase):
+    @patch("shutil.which")
+    @patch.object(ocr_pipeline, "_endpoint_ready", return_value=True)
+    @patch.object(ocr_pipeline.subprocess, "Popen")
+    def test_ready_mlx_endpoint_bypasses_launch_prerequisites(self, popen, _ready, which):
+        ocr_pipeline._ensure_vlm_server(ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"), {})
+
+        which.assert_not_called()
+        popen.assert_not_called()
+
+    @patch("shutil.which")
+    @patch.object(ocr_pipeline, "_endpoint_ready", return_value=True)
+    @patch.object(ocr_pipeline.subprocess, "Popen")
+    def test_ready_vulkan_endpoint_bypasses_launch_prerequisites(self, popen, _ready, which):
+        ocr_pipeline._ensure_vlm_server(
+            ocr_pipeline.RuntimeInfo("vulkan", "AMD Radeon", experimental=True),
+            {},
+        )
+
+        which.assert_not_called()
+        popen.assert_not_called()
+
     @patch("time.sleep")
     @patch("shutil.which", return_value="mlx_vlm.server")
     @patch.object(ocr_pipeline, "_endpoint_ready", side_effect=[False, True])
@@ -150,3 +171,17 @@ class VlmServerTests(unittest.TestCase):
                     "progress": 0,
                 },
             )
+
+    @patch("time.sleep")
+    @patch("builtins.open", side_effect=OSError("disk full"))
+    @patch("shutil.which", return_value="mlx_vlm.server")
+    @patch.object(ocr_pipeline, "_endpoint_ready", return_value=False)
+    @patch.object(ocr_pipeline.subprocess, "Popen")
+    def test_mlx_progress_write_failure_prevents_server_start(self, popen, _ready, _which, _open, _sleep):
+        with self.assertRaisesRegex(RuntimeError, "progress"):
+            ocr_pipeline._ensure_vlm_server(
+                ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"),
+                {"progressFile": "progress.json"},
+            )
+
+        popen.assert_not_called()

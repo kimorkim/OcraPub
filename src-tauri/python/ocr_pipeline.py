@@ -131,19 +131,28 @@ def _write_model_progress(path: str | None) -> None:
     try:
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
-    except Exception:
-        pass
+    except OSError as exc:
+        raise RuntimeError("Unable to write model preparation progress. Retry with CPU.") from exc
 
 
 def _ensure_vlm_server(runtime: RuntimeInfo, options: dict) -> None:
     if runtime.runtime == "mlx":
         endpoint = "http://127.0.0.1:8111/health"
+    elif runtime.runtime == "vulkan":
+        endpoint = "http://127.0.0.1:8112/health"
+    else:
+        return
+
+    if _endpoint_ready(endpoint):
+        return
+
+    if runtime.runtime == "mlx":
+        _write_model_progress(options.get("progressFile"))
         command = shutil.which("mlx_vlm.server")
         if not command:
             raise RuntimeError("MLX-VLM server is unavailable. Install mlx-vlm or retry with CPU.")
         args = [command, "--port", "8111"]
-    elif runtime.runtime == "vulkan":
-        endpoint = "http://127.0.0.1:8112/health"
+    else:
         command = shutil.which(options.get("llamaServerPath", ""))
         model = options.get("llamaModelPath")
         mmproj = options.get("llamaMmprojPath")
@@ -164,13 +173,6 @@ def _ensure_vlm_server(runtime: RuntimeInfo, options: dict) -> None:
             "-ngl",
             "99",
         ]
-    else:
-        return
-
-    if _endpoint_ready(endpoint):
-        return
-    if runtime.runtime == "mlx":
-        _write_model_progress(options.get("progressFile"))
     try:
         _VLM_PROCESSES.append(subprocess.Popen(args))
     except OSError as exc:
