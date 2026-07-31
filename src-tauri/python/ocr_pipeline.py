@@ -4,15 +4,19 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from dataclasses import asdict, dataclass
+from urllib.request import urlopen
 
 
 PIPELINE_VERSION = "v1.6"
 MODEL_NAME = "PaddlePaddle/PaddleOCR-VL-1.6"
+_VLM_PROCESSES: list[subprocess.Popen] = []
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,95 @@ def resolve_runtime(requested: str, options: dict | None = None, platform_name: 
             else "Requested GPU runtime is unavailable; using CPU. Configure CUDA or valid llama-server and GGUF paths for Windows AMD Vulkan."
         )
     return RuntimeInfo("cpu", "CPU", warning=warning)
+
+
+def pipeline_kwargs(runtime: RuntimeInfo, options: dict) -> dict:
+    kwargs = {"pipeline_version": PIPELINE_VERSION, "device": "cpu"}
+    if runtime.runtime == "cuda":
+        kwargs["device"] = "gpu"
+    elif runtime.runtime == "mlx":
+        kwargs.update(
+            vl_rec_backend="mlx-vlm-server",
+            vl_rec_server_url="http://127.0.0.1:8111/",
+            vl_rec_api_model_name=MODEL_NAME,
+        )
+    elif runtime.runtime == "vulkan":
+        kwargs.update(
+            vl_rec_backend="llama-cpp-server",
+            vl_rec_server_url="http://127.0.0.1:8112/v1",
+            vl_rec_api_model_name=MODEL_NAME,
+        )
+    return kwargs
+
+
+def _endpoint_ready(endpoint: str) -> bool:
+    try:
+        with urlopen(endpoint, timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _write_model_progress(path: str | None) -> None:
+    if not path:
+        return
+    payload = {
+        "stage": "model",
+        "message": "PaddleOCR-VL-1.6 모델 확인 및 다운로드 중",
+        "progress": 0,
+    }
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _ensure_vlm_server(runtime: RuntimeInfo, options: dict) -> None:
+    if runtime.runtime == "mlx":
+        endpoint = "http://127.0.0.1:8111/health"
+        command = shutil.which("mlx_vlm.server")
+        if not command:
+            raise RuntimeError("MLX-VLM server is unavailable. Install mlx-vlm or retry with CPU.")
+        args = [command, "--port", "8111"]
+    elif runtime.runtime == "vulkan":
+        endpoint = "http://127.0.0.1:8112/health"
+        command = shutil.which(options.get("llamaServerPath", ""))
+        model = options.get("llamaModelPath")
+        mmproj = options.get("llamaMmprojPath")
+        if not command or not model or not mmproj:
+            raise RuntimeError("llama.cpp server or GGUF models are unavailable. Configure them or retry with CPU.")
+        args = [
+            command,
+            "-m",
+            model,
+            "--mmproj",
+            mmproj,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8112",
+            "--temp",
+            "0",
+            "-ngl",
+            "99",
+        ]
+    else:
+        return
+
+    if _endpoint_ready(endpoint):
+        return
+    if runtime.runtime == "mlx":
+        _write_model_progress(options.get("progressFile"))
+    try:
+        _VLM_PROCESSES.append(subprocess.Popen(args))
+    except OSError as exc:
+        raise RuntimeError("VLM server could not start. Retry with CPU.") from exc
+    for _ in range(20):
+        time.sleep(0.5)
+        if _endpoint_ready(endpoint):
+            return
+    raise RuntimeError("VLM server did not become ready. Retry with CPU.")
 
 
 def _write_progress(path: str | None, page: int, total: int) -> None:

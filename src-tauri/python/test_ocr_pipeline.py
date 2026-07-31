@@ -1,5 +1,7 @@
+import json
 import pathlib
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -57,3 +59,94 @@ class RuntimeSelectionTests(unittest.TestCase):
         info = ocr_pipeline.resolve_runtime("gpu", platform_name="win32")
         self.assertEqual(info.runtime, "cpu")
         self.assertIn("CPU", info.warning)
+
+
+class PipelineConfigurationTests(unittest.TestCase):
+    def test_mlx_uses_official_server_contract(self):
+        kwargs = ocr_pipeline.pipeline_kwargs(
+            ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"),
+            {},
+        )
+        self.assertEqual(kwargs["pipeline_version"], "v1.6")
+        self.assertEqual(kwargs["vl_rec_backend"], "mlx-vlm-server")
+        self.assertEqual(kwargs["vl_rec_api_model_name"], ocr_pipeline.MODEL_NAME)
+
+    def test_vulkan_uses_llama_server_contract(self):
+        kwargs = ocr_pipeline.pipeline_kwargs(
+            ocr_pipeline.RuntimeInfo("vulkan", "AMD Radeon", experimental=True),
+            {},
+        )
+        self.assertEqual(kwargs["vl_rec_backend"], "llama-cpp-server")
+        self.assertEqual(kwargs["vl_rec_server_url"], "http://127.0.0.1:8112/v1")
+
+
+class VlmServerTests(unittest.TestCase):
+    @patch("time.sleep")
+    @patch("shutil.which", return_value="mlx_vlm.server")
+    @patch.object(ocr_pipeline, "_endpoint_ready", side_effect=[False, True])
+    @patch.object(ocr_pipeline.subprocess, "Popen")
+    def test_mlx_starts_official_server_when_endpoint_is_absent(self, popen, _ready, _which, _sleep):
+        ocr_pipeline._ensure_vlm_server(ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"), {})
+
+        popen.assert_called_once_with(["mlx_vlm.server", "--port", "8111"])
+
+    @patch("time.sleep")
+    @patch("shutil.which", return_value="llama-server.exe")
+    @patch.object(ocr_pipeline, "_endpoint_ready", side_effect=[False, True])
+    @patch.object(ocr_pipeline.subprocess, "Popen")
+    def test_vulkan_starts_configured_llama_server_when_endpoint_is_absent(self, popen, _ready, _which, _sleep):
+        ocr_pipeline._ensure_vlm_server(
+            ocr_pipeline.RuntimeInfo("vulkan", "AMD Radeon", experimental=True),
+            {
+                "llamaServerPath": "llama-server.exe",
+                "llamaModelPath": "model.gguf",
+                "llamaMmprojPath": "mmproj.gguf",
+            },
+        )
+
+        popen.assert_called_once_with(
+            [
+                "llama-server.exe",
+                "-m",
+                "model.gguf",
+                "--mmproj",
+                "mmproj.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8112",
+                "--temp",
+                "0",
+                "-ngl",
+                "99",
+            ]
+        )
+
+    @patch("time.sleep")
+    @patch("shutil.which", return_value="mlx_vlm.server")
+    @patch.object(ocr_pipeline, "_endpoint_ready", return_value=False)
+    @patch.object(ocr_pipeline.subprocess, "Popen")
+    def test_server_start_failure_instructs_user_to_retry_with_cpu(self, _popen, _ready, _which, _sleep):
+        with self.assertRaisesRegex(RuntimeError, "CPU"):
+            ocr_pipeline._ensure_vlm_server(ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"), {})
+
+    @patch("time.sleep")
+    @patch("shutil.which", return_value="mlx_vlm.server")
+    @patch.object(ocr_pipeline, "_endpoint_ready", side_effect=[False, True])
+    @patch.object(ocr_pipeline.subprocess, "Popen")
+    def test_mlx_records_model_preparation_without_download_percentage(self, _popen, _ready, _which, _sleep):
+        with tempfile.TemporaryDirectory() as directory:
+            progress_file = pathlib.Path(directory, "progress.json")
+            ocr_pipeline._ensure_vlm_server(
+                ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"),
+                {"progressFile": str(progress_file)},
+            )
+
+            self.assertEqual(
+                json.loads(progress_file.read_text(encoding="utf-8")),
+                {
+                    "stage": "model",
+                    "message": "PaddleOCR-VL-1.6 모델 확인 및 다운로드 중",
+                    "progress": 0,
+                },
+            )
