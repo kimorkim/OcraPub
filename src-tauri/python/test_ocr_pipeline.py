@@ -30,6 +30,13 @@ class RuntimeSelectionTests(unittest.TestCase):
         self.assertEqual(info.runtime, "mlx")
 
     @patch.object(ocr_pipeline, "_cuda_device", return_value=None)
+    @patch.object(ocr_pipeline, "_mlx_available", return_value=False)
+    def test_macos_gpu_fallback_warning_names_mlx_vlm(self, _mlx, _cuda):
+        info = ocr_pipeline.resolve_runtime("gpu", platform_name="darwin")
+        self.assertEqual(info.runtime, "cpu")
+        self.assertIn("MLX-VLM", info.warning)
+
+    @patch.object(ocr_pipeline, "_cuda_device", return_value=None)
     @patch.object(ocr_pipeline, "_llama_vulkan_device", return_value="AMD Radeon")
     def test_windows_amd_uses_experimental_vulkan(self, _llama, _cuda):
         info = ocr_pipeline.resolve_runtime(

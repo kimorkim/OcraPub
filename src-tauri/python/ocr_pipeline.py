@@ -79,11 +79,13 @@ def resolve_runtime(requested: str, options: dict | None = None, platform_name: 
         vulkan = _llama_vulkan_device(options)
         if vulkan:
             return RuntimeInfo("vulkan", vulkan, experimental=True)
-    warning = (
-        "Requested GPU runtime is unavailable; using CPU. Configure CUDA or valid llama-server and GGUF paths for Windows AMD Vulkan."
-        if requested == "gpu"
-        else None
-    )
+    warning = None
+    if requested == "gpu":
+        warning = (
+            "Requested GPU runtime is unavailable; using CPU. Make MLX-VLM available to enable Apple Silicon / Metal acceleration."
+            if platform_name == "darwin"
+            else "Requested GPU runtime is unavailable; using CPU. Configure CUDA or valid llama-server and GGUF paths for Windows AMD Vulkan."
+        )
     return RuntimeInfo("cpu", "CPU", warning=warning)
 
 
