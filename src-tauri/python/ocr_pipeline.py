@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import traceback
 from dataclasses import asdict, dataclass
@@ -285,86 +284,76 @@ def _rewrite_images(markdown: str, page_dir: str, output_dir: str, page_index: i
     return md
 
 
-def run_pipeline(input_path: str, output_dir: str, progress_file: str | None, total_pages: int | None) -> dict:
-    device = os.environ.get("OCRA_DEVICE", "auto").lower()
-    warning = None
-    cpu_threads = os.environ.get("OCRA_CPU_THREADS")
-    if not cpu_threads:
-        count = os.cpu_count() or 4
-        cpu_threads = str(max(2, count))
-    os.makedirs(output_dir, exist_ok=True)
-
-    if device in ("cpu", "auto"):
-        os.environ.setdefault("OMP_NUM_THREADS", cpu_threads)
-        os.environ.setdefault("MKL_NUM_THREADS", cpu_threads)
-        os.environ.setdefault("OPENBLAS_NUM_THREADS", cpu_threads)
-        os.environ.setdefault("NUMEXPR_NUM_THREADS", cpu_threads)
-    if device == "gpu":
-        try:
-            import paddle
-
-            if not paddle.is_compiled_with_cuda():
-                warning = "GPU 가속을 선택했지만 CUDA 지원이 없어 CPU로 전환했습니다."
-                os.environ["FLAGS_use_gpu"] = "0"
-                os.environ["PADDLEOCR_USE_GPU"] = "0"
-                os.environ["CUDA_VISIBLE_DEVICES"] = ""
-            else:
-                os.environ.setdefault("FLAGS_use_gpu", "1")
-                os.environ.setdefault("PADDLEOCR_USE_GPU", "1")
-        except Exception:
-            warning = "GPU 가속 확인에 실패해 CPU로 전환했습니다."
-            os.environ["FLAGS_use_gpu"] = "0"
-            os.environ["PADDLEOCR_USE_GPU"] = "0"
-            os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    elif device == "cpu":
-        os.environ["FLAGS_use_gpu"] = "0"
-        os.environ["PADDLEOCR_USE_GPU"] = "0"
-        os.environ["CUDA_VISIBLE_DEVICES"] = ""
-
+def _create_pipeline(runtime: RuntimeInfo, options: dict):
     try:
         from paddleocr import PaddleOCRVL
-        from pypdf import PdfReader, PdfWriter
     except Exception as exc:
         raise RuntimeError(
             "PaddleOCR 패키지를 불러오지 못했습니다. requirements.txt 설치 여부를 확인하세요."
         ) from exc
+    return PaddleOCRVL(model_name=MODEL_NAME, **pipeline_kwargs(runtime, options))
 
-    pipeline = PaddleOCRVL(model_name=MODEL_NAME, pipeline_version=PIPELINE_VERSION)
-    reader = PdfReader(input_path)
-    pages = reader.pages
-    total = total_pages or len(pages)
-    combined_md_parts: list[str] = []
 
-    with tempfile.TemporaryDirectory(dir=output_dir) as temp_dir:
-        for index, page in enumerate(pages, start=1):
-            page_dir = os.path.join(temp_dir, f"page_{index:04d}")
-            os.makedirs(page_dir, exist_ok=True)
-            page_pdf = os.path.join(page_dir, f"page_{index:04d}.pdf")
-            writer = PdfWriter()
-            writer.add_page(page)
-            with open(page_pdf, "wb") as handle:
-                writer.write(handle)
+def run_pipeline(
+    input_path: str,
+    output_dir: str,
+    progress_file: str | None,
+    total_pages: int | None,
+    device: str = "auto",
+    runtime_options: dict | None = None,
+) -> dict:
+    options = dict(runtime_options or {})
+    if progress_file:
+        options["progressFile"] = progress_file
+    runtime = resolve_runtime(device, options)
+    try:
+        _ensure_vlm_server(runtime, options)
+    except RuntimeError as exc:
+        if runtime.runtime not in {"mlx", "vulkan"}:
+            raise
+        runtime = RuntimeInfo(
+            "cpu",
+            "CPU",
+            warning=(
+                f"{exc} GPU VLM server startup failed; using CPU. "
+                "Check the server and model paths before retrying GPU."
+            ),
+        )
+        _ensure_vlm_server(runtime, options)
+    pipeline = _create_pipeline(runtime, options)
+    os.makedirs(output_dir, exist_ok=True)
+    existing_markdown = set(glob.glob(os.path.join(output_dir, "*.md")))
+    pages = []
+    for index, result in enumerate(pipeline.predict(input=input_path), start=1):
+        pages.append(result)
+        _write_progress(progress_file, index, total_pages or index)
+    restructured = pipeline.restructure_pages(
+        pages,
+        merge_tables=True,
+        relevel_titles=True,
+        concatenate_pages=True,
+    )
+    for result in restructured:
+        result.save_to_markdown(save_path=output_dir)
 
-            results = pipeline.predict(page_pdf)
-            for res in results:
-                res.save_to_markdown(save_path=page_dir)
-
-            md_files = sorted(glob.glob(os.path.join(page_dir, "*.md")), key=os.path.getmtime)
-            if md_files:
-                md_path = md_files[-1]
-                with open(md_path, "r", encoding="utf-8") as handle:
-                    md_content = handle.read()
-                md_content = _rewrite_images(md_content, page_dir, output_dir, index, temp_dir)
-                combined_md_parts.append(md_content)
-
-            _write_progress(progress_file, index, total)
-
-    combined_md = "\n\n---\n\n".join(part for part in combined_md_parts if part.strip())
-    combined_path = os.path.join(output_dir, "combined.md")
-    with open(combined_path, "w", encoding="utf-8") as handle:
-        handle.write(combined_md)
-
-    return {"markdown_path": combined_path, "markdown": combined_md, "warning": warning}
+    markdown_files = set(glob.glob(os.path.join(output_dir, "*.md"))) - existing_markdown
+    if len(markdown_files) != 1:
+        raise RuntimeError(
+            "PaddleOCR-VL-1.6이 Markdown 결과를 생성하지 못했습니다. "
+            f"output_dir={output_dir}; files={sorted(markdown_files)}"
+        )
+    markdown_path = markdown_files.pop()
+    with open(markdown_path, "r", encoding="utf-8") as handle:
+        markdown = handle.read()
+    markdown = _rewrite_images(markdown, output_dir, output_dir, 1, None)
+    with open(markdown_path, "w", encoding="utf-8") as handle:
+        handle.write(markdown)
+    return {
+        "markdown_path": markdown_path,
+        "markdown": markdown,
+        "warning": runtime.warning,
+        "runtime": runtime.to_dict(),
+    }
 
 
 def main() -> None:

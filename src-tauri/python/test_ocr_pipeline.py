@@ -9,6 +9,29 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import ocr_pipeline
 
 
+class FakeResult:
+    def __init__(self, text, name="combined.md"):
+        self.text = text
+        self.name = name
+
+    def save_to_markdown(self, save_path):
+        pathlib.Path(save_path, self.name).write_text(self.text, encoding="utf-8")
+
+
+class FakePipeline:
+    def __init__(self):
+        self.predicted = None
+        self.restructured = None
+
+    def predict(self, input):
+        self.predicted = input
+        return [FakeResult("p1"), FakeResult("p2")]
+
+    def restructure_pages(self, pages, **kwargs):
+        self.restructured = (pages, kwargs)
+        return [FakeResult("# Document\n\nMerged table")]
+
+
 class SingleEngineTests(unittest.TestCase):
     def test_pipeline_version_is_v16(self):
         self.assertEqual(ocr_pipeline.PIPELINE_VERSION, "v1.6")
@@ -78,6 +101,118 @@ class PipelineConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(kwargs["vl_rec_backend"], "llama-cpp-server")
         self.assertEqual(kwargs["vl_rec_server_url"], "http://127.0.0.1:8112/v1")
+
+
+class PipelineRunTests(unittest.TestCase):
+    def test_predicts_and_restructures_the_full_document(self):
+        fake = FakePipeline()
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            ocr_pipeline, "_create_pipeline", return_value=fake
+        ), patch.object(
+            ocr_pipeline, "resolve_runtime", return_value=ocr_pipeline.RuntimeInfo("cpu", "CPU")
+        ), patch.object(
+            ocr_pipeline, "_ensure_vlm_server"
+        ):
+            input_path = str(pathlib.Path(directory, "input.pdf"))
+            output_dir = str(pathlib.Path(directory, "output"))
+            result = ocr_pipeline.run_pipeline(input_path, output_dir, None, 2)
+
+        self.assertEqual(fake.predicted, input_path)
+        self.assertEqual(
+            fake.restructured[1],
+            {
+                "merge_tables": True,
+                "relevel_titles": True,
+                "concatenate_pages": True,
+            },
+        )
+        self.assertIn("Merged table", result["markdown"])
+        self.assertEqual(result["runtime"]["runtime"], "cpu")
+
+    def test_raises_when_restructure_creates_no_markdown(self):
+        fake = FakePipeline()
+        fake.restructure_pages = lambda pages, **kwargs: []
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            ocr_pipeline, "_create_pipeline", return_value=fake
+        ), patch.object(
+            ocr_pipeline, "resolve_runtime", return_value=ocr_pipeline.RuntimeInfo("cpu", "CPU")
+        ), patch.object(
+            ocr_pipeline, "_ensure_vlm_server"
+        ):
+            output_dir = str(pathlib.Path(directory, "output"))
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"PaddleOCR-VL-1\.6이 Markdown 결과를 생성하지 못했습니다\..*files=\[\]",
+            ):
+                ocr_pipeline.run_pipeline("input.pdf", output_dir, None, 2)
+
+    def test_raises_when_restructure_creates_multiple_markdown_files(self):
+        fake = FakePipeline()
+        fake.restructure_pages = lambda pages, **kwargs: [
+            FakeResult("one", "one.md"),
+            FakeResult("two", "two.md"),
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            ocr_pipeline, "_create_pipeline", return_value=fake
+        ), patch.object(
+            ocr_pipeline, "resolve_runtime", return_value=ocr_pipeline.RuntimeInfo("cpu", "CPU")
+        ), patch.object(
+            ocr_pipeline, "_ensure_vlm_server"
+        ):
+            output_dir = str(pathlib.Path(directory, "output"))
+            with self.assertRaisesRegex(RuntimeError, r"one\.md.*two\.md"):
+                ocr_pipeline.run_pipeline("input.pdf", output_dir, None, 2)
+
+    def test_gpu_server_failure_retries_once_on_cpu(self):
+        fake = FakePipeline()
+        runtimes = []
+
+        def create_pipeline(runtime, _options):
+            runtimes.append(runtime.runtime)
+            return fake
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            ocr_pipeline, "_create_pipeline", side_effect=create_pipeline
+        ), patch.object(
+            ocr_pipeline,
+            "resolve_runtime",
+            return_value=ocr_pipeline.RuntimeInfo("mlx", "Apple Silicon / Metal"),
+        ), patch.object(
+            ocr_pipeline,
+            "_ensure_vlm_server",
+            side_effect=[RuntimeError("MLX-VLM server did not start"), None],
+        ) as ensure_server:
+            result = ocr_pipeline.run_pipeline(
+                "input.pdf",
+                str(pathlib.Path(directory, "output")),
+                None,
+                2,
+                device="gpu",
+            )
+
+        self.assertEqual(runtimes, ["cpu"])
+        self.assertEqual(ensure_server.call_count, 2)
+        self.assertEqual(result["runtime"]["runtime"], "cpu")
+        self.assertIn("MLX-VLM server did not start", result["warning"])
+        self.assertIn("CPU", result["warning"])
+
+    def test_writes_only_inside_the_supplied_run_directory(self):
+        fake = FakePipeline()
+        with tempfile.TemporaryDirectory() as directory:
+            final_destination = pathlib.Path(directory, "final.md")
+            final_destination.write_text("keep", encoding="utf-8")
+            output_dir = pathlib.Path(directory, "run")
+            with patch.object(
+                ocr_pipeline, "_create_pipeline", return_value=fake
+            ), patch.object(
+                ocr_pipeline, "resolve_runtime", return_value=ocr_pipeline.RuntimeInfo("cpu", "CPU")
+            ), patch.object(
+                ocr_pipeline, "_ensure_vlm_server"
+            ):
+                result = ocr_pipeline.run_pipeline("input.pdf", str(output_dir), None, 2)
+
+            self.assertEqual(final_destination.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(pathlib.Path(result["markdown_path"]).parent, output_dir)
 
 
 class VlmServerTests(unittest.TestCase):
