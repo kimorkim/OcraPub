@@ -7,8 +7,28 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
+
+static CONVERSION_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct ConversionGuard;
+
+impl ConversionGuard {
+    fn acquire() -> Result<Self, String> {
+        CONVERSION_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self)
+            .map_err(|_| "Another conversion is already running.".to_string())
+    }
+}
+
+impl Drop for ConversionGuard {
+    fn drop(&mut self) {
+        CONVERSION_BUSY.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +61,7 @@ struct ConvertResult {
     markdown_path: String,
     markdown: String,
     output_dir: String,
+    epub_path: Option<String>,
     warning: Option<String>,
     runtime: RuntimeInfo,
 }
@@ -112,6 +133,15 @@ struct ConvertRequest {
     output_stem: String,
     device: Option<String>,
     runtime_options: RuntimeOptions,
+    epub: Option<EpubRequest>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EpubRequest {
+    output_path: String,
+    title: Option<String>,
+    split_by_hr: Option<bool>,
 }
 
 fn emit_progress(
@@ -153,6 +183,50 @@ fn available_path(dir: &Path, stem: &str, extension: &str) -> PathBuf {
         }
     }
     unreachable!()
+}
+
+fn promote_artifacts(artifacts: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    for (_, destination) in artifacts {
+        if destination.exists() {
+            return Err(format!(
+                "Final output already exists: {}",
+                destination.display()
+            ));
+        }
+    }
+
+    let mut promoted: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (source, destination) in artifacts {
+        if let Err(error) = fs::rename(source, destination) {
+            let mut rollback_errors = Vec::new();
+            for (staged, final_path) in promoted.iter().rev() {
+                if let Err(rollback_error) = fs::rename(final_path, staged) {
+                    let remove_result = if final_path.is_dir() {
+                        fs::remove_dir_all(final_path)
+                    } else {
+                        fs::remove_file(final_path)
+                    };
+                    if let Err(remove_error) = remove_result {
+                        rollback_errors.push(format!(
+                            "{}: {rollback_error}; cleanup: {remove_error}",
+                            final_path.display()
+                        ));
+                    }
+                }
+            }
+            let rollback_note = if rollback_errors.is_empty() {
+                String::new()
+            } else {
+                format!(" Rollback failed: {}", rollback_errors.join("; "))
+            };
+            return Err(format!(
+                "Could not promote {}: {error}.{rollback_note}",
+                destination.display()
+            ));
+        }
+        promoted.push((source.clone(), destination.clone()));
+    }
+    Ok(())
 }
 
 fn parse_script_result(output: &std::process::Output) -> Result<ScriptResult, String> {
@@ -225,12 +299,30 @@ async fn convert_pdf_to_markdown(
     app: tauri::AppHandle,
     request: ConvertRequest,
 ) -> Result<ConvertResult, String> {
+    let _conversion_guard = ConversionGuard::acquire()?;
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let start = Instant::now();
         let effective_device = request.device.clone().unwrap_or_else(|| "auto".to_string());
         let final_dir = PathBuf::from(&request.output_dir);
         fs::create_dir_all(&final_dir).map_err(|e| e.to_string())?;
+        if let Some(epub_request) = &request.epub {
+            let epub_parent = Path::new(&epub_request.output_path)
+                .parent()
+                .ok_or_else(|| "EPUB output path is invalid.".to_string())?;
+            let canonical_final_dir = fs::canonicalize(&final_dir).map_err(|e| e.to_string())?;
+            let canonical_epub_parent =
+                fs::canonicalize(epub_parent).map_err(|_| {
+                    "Atomic PDF conversion requires EPUB output in the same outputDir as Markdown and images."
+                        .to_string()
+                })?;
+            if canonical_epub_parent != canonical_final_dir {
+                return Err(
+                    "Atomic PDF conversion requires EPUB output in the same outputDir as Markdown and images."
+                        .to_string(),
+                );
+            }
+        }
         let timestamp = Local::now().format("%Y%m%d-%H%M%S-%f").to_string();
         let run_dir = final_dir.join(format!(".ocra-run-{timestamp}-{}", std::process::id()));
         fs::create_dir(&run_dir).map_err(|e| e.to_string())?;
@@ -388,14 +480,40 @@ async fn convert_pdf_to_markdown(
             } else {
                 script_result.markdown.clone()
             };
+
+            let (staged_epub, target_epub) = if let Some(epub_request) = &request.epub {
+                let requested_path = PathBuf::from(&epub_request.output_path);
+                let epub_stem = requested_path
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "EPUB output name is invalid.".to_string())?;
+                let target = available_path(&final_dir, epub_stem, "epub");
+                let staged = run_dir.join("result.epub");
+                epub::markdown_to_epub(
+                    &script_result.markdown,
+                    &staged,
+                    epub_request.title.as_deref().unwrap_or(target_stem),
+                    Some(&run_dir),
+                    epub_request.split_by_hr.unwrap_or(false),
+                )?;
+                (Some(staged), Some(target))
+            } else {
+                (None, None)
+            };
+
             fs::write(&source_markdown, &markdown_text).map_err(|e| e.to_string())?;
 
             let _ = fs::remove_file(&result_json_path);
             let _ = fs::remove_file(&progress_file);
+            let mut artifacts = vec![(source_markdown.clone(), target_markdown.clone())];
             if source_images.exists() {
-                fs::rename(&source_images, &target_images).map_err(|e| e.to_string())?;
+                artifacts.push((source_images, target_images));
             }
-            fs::rename(&source_markdown, &target_markdown).map_err(|e| e.to_string())?;
+            if let (Some(staged), Some(target)) = (&staged_epub, &target_epub) {
+                artifacts.push((staged.clone(), target.clone()));
+            }
+            promote_artifacts(&artifacts)?;
 
             emit_progress(
                 &app_handle,
@@ -410,6 +528,7 @@ async fn convert_pdf_to_markdown(
                 markdown_path: target_markdown.to_string_lossy().to_string(),
                 markdown: markdown_text,
                 output_dir: final_dir.to_string_lossy().to_string(),
+                epub_path: target_epub.map(|path| path.to_string_lossy().to_string()),
                 warning: script_result.warning,
                 runtime: script_result.runtime,
             })
@@ -421,8 +540,14 @@ async fn convert_pdf_to_markdown(
                 "{error} Temporary output cleanup failed: {cleanup_error}"
             )),
             (Err(error), _) => Err(error),
-            (Ok(_), Err(cleanup_error)) => {
-                Err(format!("Temporary output cleanup failed: {cleanup_error}"))
+            (Ok(mut result), Err(cleanup_error)) => {
+                let cleanup_warning =
+                    format!("Temporary output cleanup failed: {cleanup_error}");
+                result.warning = Some(match result.warning {
+                    Some(warning) => format!("{warning} {cleanup_warning}"),
+                    None => cleanup_warning,
+                });
+                Ok(result)
             }
             (Ok(result), Ok(())) => Ok(result),
         }
@@ -442,7 +567,7 @@ struct ExportRequest {
 }
 
 #[tauri::command]
-fn export_markdown_to_epub(request: ExportRequest) -> Result<(), String> {
+fn export_markdown_to_epub(request: ExportRequest) -> Result<String, String> {
     let markdown_path = request.markdown_path.clone();
     let markdown = match request.markdown {
         Some(value) if !value.trim().is_empty() => value,
@@ -458,13 +583,39 @@ fn export_markdown_to_epub(request: ExportRequest) -> Result<(), String> {
         .as_ref()
         .and_then(|path| Path::new(path).parent())
         .map(|path| path.to_path_buf());
-    epub::markdown_to_epub(
+    let requested_path = PathBuf::from(&request.output_epub_path);
+    let target_dir = requested_path
+        .parent()
+        .ok_or_else(|| "EPUB output path is invalid.".to_string())?;
+    fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+    let target_stem = requested_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "EPUB output name is invalid.".to_string())?;
+    let target_path = available_path(target_dir, target_stem, "epub");
+    let timestamp = Local::now().format("%Y%m%d-%H%M%S-%f").to_string();
+    let run_dir = target_dir.join(format!(".ocra-epub-{timestamp}-{}", std::process::id()));
+    fs::create_dir(&run_dir).map_err(|e| e.to_string())?;
+    let staged_path = run_dir.join("result.epub");
+
+    let export = epub::markdown_to_epub(
         &markdown,
-        Path::new(&request.output_epub_path),
+        &staged_path,
         &title,
         base_dir.as_deref(),
         request.split_by_hr.unwrap_or(false),
     )
+    .and_then(|_| promote_artifacts(&[(staged_path, target_path.clone())]))
+    .map(|_| target_path.to_string_lossy().to_string());
+    let cleanup = fs::remove_dir_all(&run_dir).map_err(|e| e.to_string());
+    match (export, cleanup) {
+        (Err(error), Err(cleanup_error)) => Err(format!(
+            "{error} Temporary output cleanup failed: {cleanup_error}"
+        )),
+        (Err(error), _) => Err(error),
+        (Ok(path), _) => Ok(path),
+    }
 }
 
 #[tauri::command]
@@ -517,6 +668,45 @@ mod tests {
             available_path(&test_dir, "report", "md"),
             test_dir.join("report-3.md")
         );
+
+        fs::remove_dir_all(&test_dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_overlapping_conversions_and_releases_after_drop() {
+        let first = ConversionGuard::acquire().unwrap();
+        assert_eq!(
+            ConversionGuard::acquire().err().as_deref(),
+            Some("Another conversion is already running.")
+        );
+        drop(first);
+        assert!(ConversionGuard::acquire().is_ok());
+    }
+
+    #[test]
+    fn rolls_back_already_promoted_artifacts_when_a_later_move_fails() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "ocra-promotion-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&test_dir).unwrap();
+        let staged_markdown = test_dir.join("staged.md");
+        let missing_epub = test_dir.join("missing.epub");
+        let final_markdown = test_dir.join("final.md");
+        let final_epub = test_dir.join("final.epub");
+        fs::write(&staged_markdown, "keep").unwrap();
+
+        assert!(promote_artifacts(&[
+            (staged_markdown.clone(), final_markdown.clone()),
+            (missing_epub, final_epub),
+        ])
+        .is_err());
+        assert_eq!(fs::read_to_string(&staged_markdown).unwrap(), "keep");
+        assert!(!final_markdown.exists());
 
         fs::remove_dir_all(&test_dir).unwrap();
     }

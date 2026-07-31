@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { basename, dirname } from "@tauri-apps/api/path";
+import { basename, dirname, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import Button from "./components/Button";
 import Metric from "./components/Metric";
@@ -13,6 +13,7 @@ type ConvertResult = {
   markdownPath: string;
   markdown: string;
   outputDir: string;
+  epubPath: string | null;
   warning: string | null;
   runtime: RuntimeInfo;
 };
@@ -218,7 +219,7 @@ export default function App() {
     return `${baseDir}/${stem}-imgs`;
   };
 
-  const handleConvert = async () => {
+  const handleConvert = async (includeEpub = false) => {
     if (!pdfPath) {
       setError("먼저 PDF를 선택해 주세요.");
       return;
@@ -232,6 +233,9 @@ export default function App() {
       dirname(target),
       basename(target, ".md"),
     ]);
+    const requestedEpubPath = includeEpub
+      ? await join(requestedOutputDir, `${requestedOutputStem}.epub`)
+      : null;
     setIsConverting(true);
     setError(null);
     setWarning(null);
@@ -250,6 +254,13 @@ export default function App() {
           outputStem: requestedOutputStem,
           device: deviceForRun,
           runtimeOptions: {},
+          epub: requestedEpubPath
+            ? {
+                outputPath: requestedEpubPath,
+                title: requestedOutputStem,
+                splitByHr,
+              }
+            : null,
         },
       });
       setMarkdown(result.markdown);
@@ -258,7 +269,7 @@ export default function App() {
       setWarning(result.warning ?? null);
       setProgressMessage("완료");
       setProgressValue(100);
-      setStatus("Markdown 내보내기 완료");
+      setStatus(includeEpub ? "Markdown/ePub 내보내기 완료" : "Markdown 내보내기 완료");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setError(message);
@@ -269,6 +280,19 @@ export default function App() {
   };
 
   const handleExport = async () => {
+    if (inputMode === "pdf") {
+      if (!pdfPath) {
+        setError("먼저 PDF를 선택해 주세요.");
+        return;
+      }
+      setIsExporting(true);
+      try {
+        await handleConvert(true);
+      } finally {
+        setIsExporting(false);
+      }
+      return;
+    }
     if (!markdownPath && !markdown) {
       setError("내보낼 Markdown이 없습니다.");
       return;
@@ -289,7 +313,7 @@ export default function App() {
         setStatus("내보내기 취소");
         return;
       }
-      await invoke("export_markdown_to_epub", {
+      await invoke<string>("export_markdown_to_epub", {
         request: {
           markdownPath,
           markdown,
@@ -379,7 +403,7 @@ export default function App() {
               <Button className="compact" variant="secondary" onClick={handleSelectPdf}>
                 PDF 가져오기
               </Button>
-              <Button onClick={handleConvert} disabled={!pdfPath || isConverting}>
+              <Button onClick={() => handleConvert()} disabled={!pdfPath || isConverting}>
                 {isConverting ? "내보내는 중..." : "MD 내보내기"}
               </Button>
             </>
@@ -478,7 +502,11 @@ export default function App() {
             <Button
               variant="secondary"
               onClick={handleExport}
-              disabled={isExporting || (!markdownPath && !markdown)}
+              disabled={
+                isExporting ||
+                isConverting ||
+                (inputMode === "pdf" ? !pdfPath : !markdownPath && !markdown)
+              }
             >
               {isExporting ? "내보내는 중..." : "ePub 내보내기"}
             </Button>
