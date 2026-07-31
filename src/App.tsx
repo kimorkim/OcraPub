@@ -1,624 +1,331 @@
-import { useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { basename, dirname, join } from "@tauri-apps/api/path";
-import { open, save } from "@tauri-apps/plugin-dialog";
-import Button from "./components/Button";
-import Metric from "./components/Metric";
-import Panel from "./components/Panel";
-import StatusBanner from "./components/StatusBanner";
+import { useState } from "react";
 import appIcon from "./assets/app-icon.png";
+import Icon from "./components/Icon";
+import type { Job } from "./jobQueue";
 
-type ConvertResult = {
-  markdownPath: string;
-  markdown: string;
-  outputDir: string;
-  epubPath: string | null;
-  warning: string | null;
-  runtime: RuntimeInfo;
-};
+type View = "convert" | "history" | "settings";
 
-type RuntimeInfo = {
-  runtime: string;
-  device: string;
-  experimental: boolean;
-  warning: string | null;
-};
+const NAV_ITEMS: { id: View; label: string }[] = [
+  { id: "convert", label: "변환" },
+  { id: "history", label: "기록" },
+  { id: "settings", label: "설정" },
+];
 
-type ProgressPayload = {
-  jobId: string;
-  stage: string;
-  message: string;
-  progress: number;
-  elapsedSeconds: number;
-  etaSeconds: number | null;
+const JOBS: Job[] = [
+  {
+    id: "sample-running",
+    sourcePath: "C:\\문서\\2026_연구보고서.pdf",
+    sourceName: "2026_연구보고서.pdf",
+    sourceType: "pdf",
+    outputMode: "markdown-epub",
+    outputDir: "C:\\문서\\OCRA",
+    device: "auto",
+    status: "running",
+    progress: 62,
+    message: "48 / 78 페이지 · 약 3분 남음",
+    createdAt: "2026-07-31T09:00:00.000Z",
+  },
+  {
+    id: "sample-queued",
+    sourcePath: "C:\\문서\\회의자료.pdf",
+    sourceName: "회의자료.pdf",
+    sourceType: "pdf",
+    outputMode: "markdown",
+    outputDir: "C:\\문서\\OCRA",
+    device: "auto",
+    status: "queued",
+    progress: 0,
+    message: "대기 중",
+    createdAt: "2026-07-31T09:03:00.000Z",
+  },
+  {
+    id: "sample-completed",
+    sourcePath: "C:\\문서\\제품안내서.pdf",
+    sourceName: "제품안내서.pdf",
+    sourceType: "pdf",
+    outputMode: "markdown",
+    outputDir: "C:\\문서\\OCRA",
+    device: "cpu",
+    status: "completed",
+    progress: 100,
+    message: "완료",
+    createdAt: "2026-07-30T05:20:00.000Z",
+    completedAt: "2026-07-30T05:26:00.000Z",
+    markdownPath: "C:\\문서\\OCRA\\제품안내서.md",
+  },
+];
+
+const STATUS_LABELS: Record<Job["status"], string> = {
+  queued: "대기",
+  running: "변환 중",
+  completed: "완료",
+  failed: "실패",
 };
 
 export default function App() {
-  const isTauri = typeof window !== "undefined" && Boolean((window as any).__TAURI__?.core);
-  const [inputMode, setInputMode] = useState<"pdf" | "md">("pdf");
-  const [deviceMode, setDeviceMode] = useState<"auto" | "cpu" | "gpu">("auto");
-  const [pdfPath, setPdfPath] = useState<string | null>(null);
-  const [mdSourcePath, setMdSourcePath] = useState<string | null>(null);
-  const [markdown, setMarkdown] = useState("");
-  const [markdownPath, setMarkdownPath] = useState<string | null>(null);
-  const [outputDir, setOutputDir] = useState<string | null>(null);
-  const [markdownExportPath, setMarkdownExportPath] = useState<string | null>(null);
-  const [status, setStatus] = useState<string>("대기 중");
-  const [error, setError] = useState<string | null>(null);
-  const [warning, setWarning] = useState<string | null>(null);
-  const [showSettings, setShowSettings] = useState(false);
-  const [splitByHr, setSplitByHr] = useState(false);
-  const [isConverting, setIsConverting] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
-  const [progressStage, setProgressStage] = useState<string>("대기");
-  const [progressMessage, setProgressMessage] = useState<string>("대기 중");
-  const [progressValue, setProgressValue] = useState<number>(0);
-  const [elapsedMs, setElapsedMs] = useState<number>(0);
-  const [etaMs, setEtaMs] = useState<number | null>(null);
+  const [view, setView] = useState<View>("convert");
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const activeJobs = JOBS.filter((job) => job.status === "queued" || job.status === "running");
+  const historyJobs = JOBS.filter((job) => job.status === "completed" || job.status === "failed");
 
-  const fileLabel = useMemo(() => {
-    if (inputMode === "md") {
-      return mdSourcePath ?? "선택된 Markdown 없음";
-    }
-    return pdfPath ?? "선택된 PDF 없음";
-  }, [inputMode, mdSourcePath, pdfPath]);
-
-  const outputLabel = useMemo(
-    () => {
-      if (markdownExportPath) {
-        return markdownExportPath.replace(/[/\\][^/\\]+$/, "");
-      }
-      return outputDir ?? "미설정";
-    },
-    [markdownExportPath, outputDir],
-  );
-
-  useEffect(() => {
-    if (!isTauri) {
-      return;
-    }
-    const unlistenPromise = listen<ProgressPayload>("ocr:progress", (event) => {
-      if (event.payload.jobId !== "single-job") {
-        return;
-      }
-      setProgressStage(event.payload.stage);
-      setProgressMessage(event.payload.message);
-      setProgressValue(event.payload.progress);
-      if (typeof event.payload.elapsedSeconds === "number") {
-        setElapsedMs(event.payload.elapsedSeconds * 1000);
-      }
-      if (typeof event.payload.etaSeconds === "number") {
-        setEtaMs(event.payload.etaSeconds * 1000);
-      }
-    });
-    return () => {
-      unlistenPromise.then((unlisten) => unlisten());
-    };
-  }, [isTauri]);
-
-  useEffect(() => {
-    const stored = window.localStorage.getItem("ocra.splitByHr");
-    if (stored === "true") {
-      setSplitByHr(true);
-    }
-  }, []);
-
-  const formatDuration = (ms: number) => {
-    const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-    const minutes = Math.floor(totalSeconds / 60);
-    const seconds = totalSeconds % 60;
-    return `${minutes}분 ${seconds.toString().padStart(2, "0")}초`;
-  };
-
-  const stageLabel = useMemo(() => {
-    const map: Record<string, string> = {
-      prepare: "준비",
-      bootstrap: "Python",
-      ocr: "OCR",
-      post: "후처리",
-      done: "완료",
-    };
-    return map[progressStage] ?? progressStage;
-  }, [progressStage]);
-
-  const fallbackEtaMs =
-    progressValue > 1 ? Math.max(0, (elapsedMs / progressValue) * (100 - progressValue)) : null;
-
-  const handleSelectPdf = async () => {
-    setError(null);
-    setStatus("파일 선택 대기");
-    try {
-      const selected = await open({
-        multiple: false,
-        filters: [{ name: "PDF", extensions: ["pdf"] }],
-      });
-      if (typeof selected === "string") {
-        setInputMode("pdf");
-        setPdfPath(selected);
-        setMdSourcePath(null);
-        setStatus("PDF 선택 완료");
-      } else {
-        setStatus("선택 취소");
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      setStatus("파일 선택 실패");
-      // eslint-disable-next-line no-console
-      console.error(err);
-    }
-  };
-
-  const handleSelectMarkdown = async () => {
-    setError(null);
-    setStatus("Markdown 선택 대기");
-    try {
-      const selected = await open({
-        multiple: false,
-        filters: [{ name: "Markdown", extensions: ["md"] }],
-      });
-      if (typeof selected === "string") {
-        const content = await invoke<string>("load_markdown", { path: selected });
-        setInputMode("md");
-        setMdSourcePath(selected);
-        setPdfPath(null);
-        setMarkdown(content);
-        setMarkdownPath(selected);
-        setStatus("Markdown 불러오기 완료");
-      } else {
-        setStatus("선택 취소");
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      setStatus("Markdown 불러오기 실패");
-      // eslint-disable-next-line no-console
-      console.error(err);
-    }
-  };
-
-  const ensureMarkdownExportPath = async () => {
-    const guessedName = pdfPath ? pdfPath.split(/[\\/]/).pop()?.replace(/\.pdf$/i, "") : undefined;
-    const defaultName = guessedName && guessedName.length > 0 ? guessedName : "export";
-    const preferredPath = markdownExportPath ?? markdownPath ?? `${defaultName}.md`;
-    const target = await save({
-      defaultPath: preferredPath,
-      filters: [{ name: "Markdown", extensions: ["md"] }],
-    });
-    if (!target) {
-      setStatus("내보내기 취소");
-      return null;
-    }
-    setMarkdownExportPath(target);
-    return target;
-  };
-
-  const handleCopyPath = async (value: string) => {
-    if (!value) {
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(value);
-      setStatus("경로 복사 완료");
-    } catch {
-      setStatus("경로 복사 실패");
-    }
-  };
-
-  const getImgsDir = (dir: string, mdPath?: string | null) => {
-    const baseDir = dir.replace(/\/+$/, "");
-    if (!mdPath) {
-      return `${baseDir}/imgs`;
-    }
-    const fileName = mdPath.split(/[\\/]/).pop() ?? "";
-    const stem = fileName.replace(/\.[^/.]+$/, "");
-    if (!stem) {
-      return `${baseDir}/imgs`;
-    }
-    return `${baseDir}/${stem}-imgs`;
-  };
-
-  const handleConvert = async (includeEpub = false) => {
-    if (!pdfPath) {
-      setError("먼저 PDF를 선택해 주세요.");
-      return;
-    }
-    const deviceForRun = deviceMode;
-    const target = await ensureMarkdownExportPath();
-    if (!target) {
-      return;
-    }
-    const [requestedOutputDir, requestedOutputStem] = await Promise.all([
-      dirname(target),
-      basename(target, ".md"),
-    ]);
-    const requestedEpubPath = includeEpub
-      ? await join(requestedOutputDir, `${requestedOutputStem}.epub`)
-      : null;
-    setIsConverting(true);
-    setError(null);
-    setWarning(null);
-    setStatus("Markdown 내보내기 진행 중");
-    setProgressStage("prepare");
-    setProgressMessage("OCR 준비 중");
-    setProgressValue(5);
-    setElapsedMs(0);
-    setEtaMs(null);
-    try {
-      const result = await invoke<ConvertResult>("convert_pdf_to_markdown", {
-        request: {
-          jobId: "single-job",
-          pdfPath,
-          outputDir: requestedOutputDir,
-          outputStem: requestedOutputStem,
-          device: deviceForRun,
-          runtimeOptions: {},
-          epub: requestedEpubPath
-            ? {
-                outputPath: requestedEpubPath,
-                title: requestedOutputStem,
-                splitByHr,
-              }
-            : null,
-        },
-      });
-      setMarkdown(result.markdown);
-      setMarkdownPath(result.markdownPath);
-      setOutputDir(result.outputDir);
-      setWarning(result.warning ?? null);
-      setProgressMessage("완료");
-      setProgressValue(100);
-      setStatus(includeEpub ? "Markdown/ePub 내보내기 완료" : "Markdown 내보내기 완료");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      setStatus("변환 실패");
-    } finally {
-      setIsConverting(false);
-    }
-  };
-
-  const handleExport = async () => {
-    if (inputMode === "pdf") {
-      if (!pdfPath) {
-        setError("먼저 PDF를 선택해 주세요.");
-        return;
-      }
-      setIsExporting(true);
-      try {
-        await handleConvert(true);
-      } finally {
-        setIsExporting(false);
-      }
-      return;
-    }
-    if (!markdownPath && !markdown) {
-      setError("내보낼 Markdown이 없습니다.");
-      return;
-    }
-    setIsExporting(true);
-    setError(null);
-    setStatus("ePub 생성 중");
-    try {
-      const guessedName = pdfPath
-        ? pdfPath.split(/[\\/]/).pop()?.replace(/\.pdf$/i, "")
-        : mdSourcePath?.split(/[\\/]/).pop()?.replace(/\.md$/i, "");
-      const defaultName = guessedName && guessedName.length > 0 ? guessedName : "export";
-      const target = await save({
-        defaultPath: `${defaultName}.epub`,
-        filters: [{ name: "ePub", extensions: ["epub"] }],
-      });
-      if (!target) {
-        setStatus("내보내기 취소");
-        return;
-      }
-      await invoke<string>("export_markdown_to_epub", {
-        request: {
-          markdownPath,
-          markdown,
-          outputEpubPath: target,
-          title: defaultName,
-          splitByHr,
-        },
-      });
-      setStatus("ePub 내보내기 완료");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      setStatus("내보내기 실패");
-    } finally {
-      setIsExporting(false);
-    }
+  const changeView = (nextView: View) => {
+    setView(nextView);
+    setInspectorOpen(false);
   };
 
   return (
-    <div className="app-frame">
-      <aside className="rail">
-        <div className="rail-brand">
-          <div className="brand-mark">
-            <img src={appIcon} alt="OCRA icon" />
-          </div>
-          <div>
-            <div className="brand-title">OCRA</div>
-            <div className="brand-sub">Conversion Suite</div>
-          </div>
+    <div className="app-shell" data-view={view}>
+      <aside className="nav-rail">
+        <div className="rail-brand" title="OCRA Studio">
+          <img src={appIcon} alt="" />
+          <span className="sr-only">OCRA Studio</span>
         </div>
-
-        <div className="rail-section">
-          <div className="rail-label">입력 유형</div>
-          <div className="mode-toggle">
+        <nav className="rail-nav" aria-label="주요 탐색">
+          {NAV_ITEMS.map((item) => (
             <button
+              key={item.id}
               type="button"
-              className={`toggle-button ${inputMode === "pdf" ? "active" : ""}`}
-              onClick={() => setInputMode("pdf")}
+              className="rail-button"
+              aria-current={view === item.id ? "page" : undefined}
+              aria-label={item.label}
+              title={item.label}
+              onClick={() => changeView(item.id)}
             >
-              PDF
+              <Icon name={item.id} />
+              <span className="nav-tooltip" role="tooltip">
+                {item.label}
+              </span>
             </button>
-            <button
-              type="button"
-              className={`toggle-button ${inputMode === "md" ? "active" : ""}`}
-              onClick={() => setInputMode("md")}
-            >
-              Markdown
-            </button>
-          </div>
-        </div>
-
-        <div className="rail-section">
-          <div className="rail-label">처리 장치</div>
-          <div className="mode-toggle triple">
-            <button
-              type="button"
-              className={`toggle-button ${deviceMode === "auto" ? "active" : ""}`}
-              onClick={() => setDeviceMode("auto")}
-            >
-              AUTO
-            </button>
-            <button
-              type="button"
-              className={`toggle-button ${deviceMode === "cpu" ? "active" : ""}`}
-              onClick={() => setDeviceMode("cpu")}
-            >
-              CPU
-            </button>
-            <button
-              type="button"
-              className={`toggle-button ${deviceMode === "gpu" ? "active" : ""}`}
-              onClick={() => setDeviceMode("gpu")}
-            >
-              GPU
-            </button>
-          </div>
-        </div>
-
-        <div className="rail-section">
-          <div className="rail-label">현재 입력</div>
-          <div className="rail-file">{fileLabel}</div>
-        </div>
-
-        <div className="rail-actions">
-          {inputMode === "pdf" ? (
-            <>
-              <Button className="compact" variant="secondary" onClick={handleSelectPdf}>
-                PDF 가져오기
-              </Button>
-              <Button onClick={() => handleConvert()} disabled={!pdfPath || isConverting}>
-                {isConverting ? "내보내는 중..." : "MD 내보내기"}
-              </Button>
-            </>
-          ) : (
-            <Button className="compact" variant="secondary" onClick={handleSelectMarkdown}>
-              Markdown 불러오기
-            </Button>
-          )}
-
-        </div>
-
-        <div className="rail-foot">
-          {(error ?? warning) ? (
-            <StatusBanner tone={error ? "error" : "warning"}>
-              {error ?? warning}
-            </StatusBanner>
-          ) : null}
+          ))}
+        </nav>
+        <div className="rail-version" title="OCRA 0.1.0">
+          v0.1
         </div>
       </aside>
 
-      <main className="workspace">
-        <header className="toolbar">
-          <div>
-            <h1 className="toolbar-title">OCRA Studio</h1>
-            <p className="toolbar-sub">로컬 파이프라인으로 PDF를 문서 자산으로 전환합니다.</p>
-          </div>
-          <div className="chip-group">
-            <div className="chip">PaddleOCR-VL-1.6</div>
-            <div className="chip">Local Runtime</div>
-            <button type="button" className="icon-button" onClick={() => setShowSettings(true)}>
-              설정
-            </button>
-          </div>
-        </header>
-
-        {showSettings ? (
-          <div className="modal-backdrop" role="presentation" onClick={() => setShowSettings(false)}>
-            <div
-              className="modal-card"
-              role="dialog"
-              aria-modal="true"
-              aria-label="설정"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <div className="modal-header">
-                <div>
-                  <div className="modal-title">설정</div>
-                  <div className="modal-sub">ePub 내보내기 동작을 조정합니다.</div>
-                </div>
-                <button
-                  type="button"
-                  className="icon-button ghost"
-                  onClick={() => setShowSettings(false)}
-                >
-                  닫기
+      <main className="main-workspace">
+        {view === "convert" ? (
+          <>
+            <header className="workspace-header">
+              <div>
+                <p className="eyebrow">OCRA Studio</p>
+                <h1>문서 변환</h1>
+                <p>PDF와 Markdown 문서를 로컬에서 순서대로 처리합니다.</p>
+              </div>
+              <div className="header-actions">
+                <button className="button secondary mobile-settings" type="button" onClick={() => setInspectorOpen(true)}>
+                  <Icon name="settings" size={17} />
+                  설정
+                </button>
+                <button className="button secondary" type="button">
+                  <Icon name="add" size={17} />
+                  파일 추가
+                </button>
+                <button className="button primary" type="button">
+                  <Icon name="play" size={17} />
+                  변환 시작
                 </button>
               </div>
-              <div className="modal-body">
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-label">XHTML 분할</div>
-                    <div className="setting-desc">Markdown의 --- 구분선을 기준으로 XHTML을 분할합니다.</div>
-                  </div>
-                  <label className="switch">
-                    <input
-                      type="checkbox"
-                      checked={splitByHr}
-                      onChange={(event) => {
-                        const next = event.target.checked;
-                        setSplitByHr(next);
-                        window.localStorage.setItem("ocra.splitByHr", String(next));
-                      }}
-                    />
-                    <span className="slider" />
-                  </label>
+            </header>
+
+            <section className="workspace-panel queue-panel" aria-labelledby="queue-title">
+              <div className="section-heading">
+                <div>
+                  <h2 id="queue-title">작업 큐</h2>
+                  <p>실행 중 1개 · 대기 1개</p>
                 </div>
+                <span className="queue-count">{activeJobs.length}</span>
               </div>
-            </div>
-          </div>
+              <div className="job-list">
+                {activeJobs.map((job) => (
+                  <article className="job-row" key={job.id}>
+                    <div className="file-icon">
+                      <Icon name="file" size={20} />
+                    </div>
+                    <div className="job-details">
+                      <div className="job-title-line">
+                        <h3>{job.sourceName}</h3>
+                        <span className={`status-badge ${job.status}`}>{STATUS_LABELS[job.status]}</span>
+                      </div>
+                      <p className="job-path">{job.sourcePath}</p>
+                      <div className="job-meta">
+                        <span>{job.sourceType.toUpperCase()}</span>
+                        <span>{job.outputMode === "markdown-epub" ? "Markdown + EPUB" : "Markdown"}</span>
+                        <span>{job.message}</span>
+                      </div>
+                      <progress aria-label={`${job.sourceName} 진행률`} max="100" value={job.progress}>
+                        {job.progress}%
+                      </progress>
+                    </div>
+                    {job.status === "queued" ? (
+                      <button
+                        className="icon-button"
+                        type="button"
+                        aria-label={`${job.sourceName} 대기열에서 제거`}
+                        title="대기열에서 제거"
+                      >
+                        <Icon name="trash" size={17} />
+                      </button>
+                    ) : (
+                      <span className="progress-value">{job.progress}%</span>
+                    )}
+                  </article>
+                ))}
+              </div>
+            </section>
+          </>
         ) : null}
 
-        <Panel className="summary-bar">
-          <div className="summary-item">
-            <div className="summary-label">입력 타입</div>
-            <div className="summary-value">{inputMode === "pdf" ? "PDF" : "Markdown"}</div>
-          </div>
-          <div className="summary-item">
-            <div className="summary-label">대상 폴더</div>
-            <div className="summary-value">{outputLabel}</div>
-          </div>
-          <div className="summary-item">
-            <div className="summary-label">파일</div>
-            <div className="summary-value">{fileLabel}</div>
-          </div>
-          <div className="summary-actions">
-            <Button
-              variant="secondary"
-              onClick={handleExport}
-              disabled={
-                isExporting ||
-                isConverting ||
-                (inputMode === "pdf" ? !pdfPath : !markdownPath && !markdown)
-              }
-            >
-              {isExporting ? "내보내는 중..." : "ePub 내보내기"}
-            </Button>
-          </div>
-        </Panel>
+        {view === "history" ? (
+          <>
+            <header className="workspace-header">
+              <div>
+                <p className="eyebrow">최근 100건</p>
+                <h1>변환 기록</h1>
+                <p>완료되거나 실패한 로컬 작업을 확인합니다.</p>
+              </div>
+            </header>
+            <section className="workspace-panel" aria-labelledby="history-title">
+              <div className="section-heading">
+                <h2 id="history-title">최근 작업</h2>
+                <span className="queue-count">{historyJobs.length}</span>
+              </div>
+              <div className="job-list">
+                {historyJobs.map((job) => (
+                  <article className="job-row history-row" key={job.id}>
+                    <div className="file-icon completed">
+                      <Icon name="file" size={20} />
+                    </div>
+                    <div className="job-details">
+                      <div className="job-title-line">
+                        <h3>{job.sourceName}</h3>
+                        <span className={`status-badge ${job.status}`}>{STATUS_LABELS[job.status]}</span>
+                      </div>
+                      <p className="job-path">{job.markdownPath ?? job.error}</p>
+                      <div className="job-meta">
+                        <span>2026. 7. 30.</span>
+                        <span>6분 12초</span>
+                        <span>CPU</span>
+                      </div>
+                    </div>
+                    <div className="row-actions">
+                      <button className="icon-button" type="button" aria-label="결과 폴더 열기" title="결과 폴더 열기">
+                        <Icon name="folder" size={17} />
+                      </button>
+                      <button className="icon-button" type="button" aria-label="같은 설정으로 재시도" title="재시도">
+                        <Icon name="retry" size={17} />
+                      </button>
+                      <button className="icon-button" type="button" aria-label="기록 삭제" title="기록 삭제">
+                        <Icon name="trash" size={17} />
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>
+          </>
+        ) : null}
 
-        <div className="workspace-grid">
-          <Panel className="stack">
-            <div className="panel-header">
-              <div className="panel-title">세션 상태</div>
-            </div>
-            <div className="metrics">
-              <div className="metric">
-                <div className="metric-label">저장 위치</div>
-                <div className="metric-value metric-path">{outputLabel}</div>
+        {view === "settings" ? (
+          <>
+            <header className="workspace-header">
+              <div>
+                <p className="eyebrow">로컬 런타임</p>
+                <h1>설정</h1>
+                <p>변환 엔진과 가속기 상태를 확인합니다.</p>
               </div>
-              <Metric label="문서 상태" value={fileLabel.includes("선택") ? "대기" : "준비됨"} />
-            </div>
-            <div className="field">
-              <div className="field-label">현재 입력</div>
-              <div>{fileLabel}</div>
-            </div>
-            <div className="field">
-              <div className="field-label">진행 상태</div>
-              <div className="progress">
-                <div className="progress-track">
-                  <div className="progress-bar" style={{ width: `${progressValue}%` }} />
-                </div>
-                <div className="progress-text">{progressMessage}</div>
-              </div>
-              <div className="progress-meta">
-                <div className="stat">
-                  <div className="stat-label">단계</div>
-                  <div className="stat-value">{stageLabel}</div>
-                </div>
-                <div className="stat">
-                  <div className="stat-label">진행률</div>
-                  <div className="stat-value">{progressValue.toFixed(0)}%</div>
-                </div>
-                <div className="stat">
-                  <div className="stat-label">경과</div>
-                  <div className="stat-value">{formatDuration(elapsedMs)}</div>
-                </div>
-                <div className="stat">
-                  <div className="stat-label">남은 시간</div>
-                  <div className="stat-value">
-                    {etaMs === null && fallbackEtaMs === null
-                      ? "-"
-                      : formatDuration(etaMs ?? fallbackEtaMs ?? 0)}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </Panel>
-
-          <Panel className="stack">
-            <div className="panel-header">
-              <div className="panel-title">결과 파일</div>
-            </div>
-            <div className="file-list">
-              <div className="file-row">
-                <div className="file-meta">
-                  <div className="field-label">Markdown 파일</div>
-                  <div className="metric-value metric-path">
-                    {markdownPath ?? "아직 내보낸 파일이 없습니다."}
-                  </div>
-                </div>
-                {markdownPath ? (
-                  <Button className="compact" variant="secondary" onClick={() => handleCopyPath(markdownPath)}>
-                    경로 복사
-                  </Button>
-                ) : null}
-              </div>
-              <div className="file-row">
-                <div className="file-meta">
-                  <div className="field-label">출력 폴더</div>
-                  <div className="metric-value metric-path">{outputDir ?? "-"}</div>
-                </div>
-                {outputDir ? (
-                  <Button className="compact" variant="secondary" onClick={() => handleCopyPath(outputDir)}>
-                    경로 복사
-                  </Button>
-                ) : null}
-              </div>
-              <div className="file-row">
-                <div className="file-meta">
-                  <div className="field-label">이미지 폴더</div>
-                  <div className="metric-value metric-path">
-                    {outputDir ? getImgsDir(outputDir, markdownPath) : "-"}
-                  </div>
-                </div>
-                {outputDir ? (
-                  <Button
-                    className="compact"
-                    variant="secondary"
-                    onClick={() => handleCopyPath(getImgsDir(outputDir, markdownPath))}
-                  >
-                    경로 복사
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-          </Panel>
-        </div>
-
-        <div className="footer-bar">
-          <div className="footer-text">
-            <span className="field-label">실행 로그</span>
-            <span className="footer-status">{status}</span>
-          </div>
-        </div>
+            </header>
+            <section className="settings-grid" aria-label="런타임 설정">
+              <article className="workspace-panel settings-card">
+                <span className="setting-kicker">OCR 엔진</span>
+                <h2>PaddleOCR-VL-1.6</h2>
+                <p>문서 구조와 텍스트를 로컬 환경에서 분석합니다.</p>
+                <span className="runtime-state success">● 준비됨</span>
+              </article>
+              <article className="workspace-panel settings-card">
+                <span className="setting-kicker">실행 장치</span>
+                <h2>자동 선택</h2>
+                <p>사용 가능한 가속기를 확인하고 적합한 런타임을 선택합니다.</p>
+                <span className="runtime-state">CPU · 감지됨</span>
+              </article>
+            </section>
+          </>
+        ) : null}
       </main>
+
+      {view === "convert" ? (
+        <aside className="inspector" data-open={inspectorOpen} aria-label="작업 설정">
+          <div className="inspector-header">
+            <div>
+              <p className="eyebrow">현재 작업</p>
+              <h2>변환 설정</h2>
+            </div>
+            <button
+              className="icon-button inspector-close"
+              type="button"
+              aria-label="설정 닫기"
+              title="닫기"
+              onClick={() => setInspectorOpen(false)}
+              tabIndex={inspectorOpen ? 0 : -1}
+            >
+              ×
+            </button>
+          </div>
+
+          <section className="inspector-section">
+            <span className="setting-label">출력 형식</span>
+            <div className="segmented-control" aria-label="출력 형식">
+              <span className="selected">Markdown</span>
+              <span>+ EPUB</span>
+            </div>
+          </section>
+
+          <section className="inspector-section">
+            <span className="setting-label">출력 폴더</span>
+            <div className="path-field">
+              <Icon name="folder" size={17} />
+              <span>C:\문서\OCRA</span>
+            </div>
+            <p className="setting-note">원본 파일명으로 결과를 자동 생성합니다.</p>
+          </section>
+
+          <section className="inspector-section">
+            <span className="setting-label">실행 장치</span>
+            <div className="segmented-control three" aria-label="실행 장치">
+              <span className="selected">자동</span>
+              <span>CPU</span>
+              <span>GPU</span>
+            </div>
+          </section>
+
+          <section className="runtime-card">
+            <div className="runtime-card-header">
+              <span className="runtime-dot" />
+              <strong>PaddleOCR 준비됨</strong>
+            </div>
+            <dl>
+              <div>
+                <dt>엔진</dt>
+                <dd>PaddleOCR-VL-1.6</dd>
+              </div>
+              <div>
+                <dt>실제 장치</dt>
+                <dd>CPU</dd>
+              </div>
+            </dl>
+          </section>
+        </aside>
+      ) : null}
+
+      <footer className="status-bar" role="status" aria-live="polite">
+        <span className="status-ready">
+          <span className="runtime-dot" />
+          로컬 런타임 준비됨
+        </span>
+        <span>PaddleOCR-VL-1.6 · CPU</span>
+        <span className="status-current">2026_연구보고서.pdf · 62%</span>
+        <span>전체 1 / 2</span>
+      </footer>
     </div>
   );
 }
