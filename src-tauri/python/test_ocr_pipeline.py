@@ -129,6 +129,31 @@ class PipelineConfigurationTests(unittest.TestCase):
 
 
 class PipelineRunTests(unittest.TestCase):
+    def test_cpu_smoke_fixture_writes_table_markdown_and_final_progress(self):
+        fake = FakePipeline()
+        fake.restructure_pages = lambda pages, **kwargs: [
+            FakeResult("# Document\n\n| Item | Total |\n| --- | ---: |\n| A | 1 |\n\n$x = y$\n")
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            ocr_pipeline, "_create_pipeline", return_value=fake
+        ), patch.object(
+            ocr_pipeline, "resolve_runtime", return_value=ocr_pipeline.RuntimeInfo("cpu", "CPU")
+        ), patch.object(
+            ocr_pipeline, "_ensure_vlm_server"
+        ):
+            output_dir = pathlib.Path(directory, "output")
+            progress_file = pathlib.Path(directory, "progress.json")
+            result = ocr_pipeline.run_pipeline(
+                "input.pdf", str(output_dir), str(progress_file), 2, device="cpu"
+            )
+            self.assertEqual(len(list(output_dir.glob("*.md"))), 1)
+            self.assertIn("| Item | Total |", result["markdown"])
+            self.assertEqual(
+                json.loads(progress_file.read_text(encoding="utf-8"))["page"],
+                json.loads(progress_file.read_text(encoding="utf-8"))["total"],
+            )
+            self.assertEqual(result["runtime"]["runtime"], "cpu")
+
     def test_predicts_and_restructures_the_full_document(self):
         fake = FakePipeline()
         with tempfile.TemporaryDirectory() as directory, patch.object(
