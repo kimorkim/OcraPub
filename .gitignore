@@ -20,6 +20,7 @@ src-tauri/python/onnx_models/
 
 # Logs
 *.log
+.superpowers/
 
 # OS / Editor
 .DS_Store
