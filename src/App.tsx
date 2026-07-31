@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import appIcon from "./assets/app-icon.png";
 import Icon from "./components/Icon";
 import type { Job } from "./jobQueue";
 
 type View = "convert" | "history" | "settings";
+
+const INSPECTOR_ID = "job-settings-panel";
 
 const NAV_ITEMS: { id: View; label: string }[] = [
   { id: "convert", label: "변환" },
@@ -65,8 +67,39 @@ const STATUS_LABELS: Record<Job["status"], string> = {
 export default function App() {
   const [view, setView] = useState<View>("convert");
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [isCompact, setIsCompact] = useState(() => window.matchMedia("(max-width: 979px)").matches);
+  const inspectorTriggerRef = useRef<HTMLButtonElement>(null);
+  const inspectorCloseRef = useRef<HTMLButtonElement>(null);
   const activeJobs = JOBS.filter((job) => job.status === "queued" || job.status === "running");
   const historyJobs = JOBS.filter((job) => job.status === "completed" || job.status === "failed");
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 979px)");
+    const updateCompactMode = () => setIsCompact(media.matches);
+    media.addEventListener("change", updateCompactMode);
+    return () => media.removeEventListener("change", updateCompactMode);
+  }, []);
+
+  useEffect(() => {
+    if (inspectorOpen && isCompact) {
+      inspectorCloseRef.current?.focus();
+    }
+  }, [inspectorOpen, isCompact]);
+
+  useEffect(() => {
+    if (!inspectorOpen || !isCompact) {
+      return;
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setInspectorOpen(false);
+        inspectorTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [inspectorOpen, isCompact]);
 
   const changeView = (nextView: View) => {
     setView(nextView);
@@ -113,7 +146,14 @@ export default function App() {
                 <p>PDF와 Markdown 문서를 로컬에서 순서대로 처리합니다.</p>
               </div>
               <div className="header-actions">
-                <button className="button secondary mobile-settings" type="button" onClick={() => setInspectorOpen(true)}>
+                <button
+                  ref={inspectorTriggerRef}
+                  className="button secondary mobile-settings"
+                  type="button"
+                  aria-expanded={inspectorOpen}
+                  aria-controls={INSPECTOR_ID}
+                  onClick={() => setInspectorOpen(true)}
+                >
                   <Icon name="settings" size={17} />
                   설정
                 </button>
@@ -254,19 +294,29 @@ export default function App() {
       </main>
 
       {view === "convert" ? (
-        <aside className="inspector" data-open={inspectorOpen} aria-label="작업 설정">
+        <aside
+          id={INSPECTOR_ID}
+          className="inspector"
+          data-open={inspectorOpen}
+          aria-hidden={isCompact && !inspectorOpen}
+          aria-labelledby={`${INSPECTOR_ID}-title`}
+          inert={isCompact && !inspectorOpen ? "" : undefined}
+        >
           <div className="inspector-header">
             <div>
               <p className="eyebrow">현재 작업</p>
-              <h2>변환 설정</h2>
+              <h2 id={`${INSPECTOR_ID}-title`}>변환 설정</h2>
             </div>
             <button
               className="icon-button inspector-close"
               type="button"
+              ref={inspectorCloseRef}
               aria-label="설정 닫기"
               title="닫기"
-              onClick={() => setInspectorOpen(false)}
-              tabIndex={inspectorOpen ? 0 : -1}
+              onClick={() => {
+                setInspectorOpen(false);
+                inspectorTriggerRef.current?.focus();
+              }}
             >
               ×
             </button>
@@ -301,7 +351,7 @@ export default function App() {
           <section className="runtime-card">
             <div className="runtime-card-header">
               <span className="runtime-dot" />
-              <strong>PaddleOCR 준비됨</strong>
+              <strong>PaddleOCR-VL-1.6</strong>
             </div>
             <dl>
               <div>
