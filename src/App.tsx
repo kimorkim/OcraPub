@@ -475,7 +475,7 @@ export default function App() {
                 <span className="queue-count">{activeJobs.length}</span>
               </div>
               {notice ? (
-                <p className="queue-notice" role="status">
+                <p className="queue-notice" role="alert">
                   {notice}
                 </p>
               ) : null}
@@ -550,7 +550,7 @@ export default function App() {
                 <span className="queue-count">{historyJobs.length}</span>
               </div>
               {notice ? (
-                <p className="queue-notice" role="status">
+                <p className="queue-notice" role="alert">
                   {notice}
                 </p>
               ) : null}
@@ -871,7 +871,7 @@ export default function App() {
         </aside>
       ) : null}
 
-      <footer className="status-bar" role="status" aria-live="polite">
+      <footer className="status-bar">
         <span className={`status-ready ${runtimeState === "준비됨" ? "" : "warning"}`}>
           <span className={`runtime-dot ${runtimeState === "준비됨" ? "" : "warning"}`} />
           {runtimeState}

@@ -407,7 +407,7 @@ input {
 }
 
 .status-badge.running {
-  color: var(--accent);
+  color: var(--accent-hover);
   background: rgba(66, 99, 235, 0.11);
 }
 
@@ -571,6 +571,7 @@ progress::-moz-progress-bar {
 
 .checkbox-setting {
   display: flex;
+  min-height: 40px;
   align-items: flex-start;
   gap: 10px;
   color: var(--text);
@@ -838,14 +839,19 @@ progress::-moz-progress-bar {
 }
 
 @media (prefers-color-scheme: dark) {
+  .status-badge.running {
+    color: #8fa0ff;
+  }
+
   .rail-brand,
   .workspace-panel {
     box-shadow: none;
   }
 
   .nav-tooltip {
-    color: #18202b;
-    background: #eef1f6;
+    color: var(--text);
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
   }
 
   .job-row:hover {
