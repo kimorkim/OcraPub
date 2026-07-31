@@ -2,6 +2,11 @@ export type JobStatus = "queued" | "running" | "completed" | "failed";
 export type SourceType = "pdf" | "md";
 export type OutputMode = "markdown" | "markdown-epub";
 export type DeviceMode = "auto" | "cpu" | "gpu";
+export type RuntimeOptions = {
+  llamaServerPath?: string;
+  llamaModelPath?: string;
+  llamaMmprojPath?: string;
+};
 
 export type RuntimeInfo = {
   runtime: "cpu" | "cuda" | "mlx" | "vulkan";
@@ -36,6 +41,8 @@ export type Job = {
   outputMode: OutputMode;
   outputDir: string;
   device: DeviceMode;
+  runtimeOptions?: RuntimeOptions;
+  splitByHr?: boolean;
   status: JobStatus;
   progress: number;
   message: string;
@@ -106,6 +113,12 @@ export function removeQueuedJob(jobs: Job[], id: string): Job[] {
     : jobs;
 }
 
+export function removeTerminalJob(jobs: Job[], id: string): Job[] {
+  return jobs.some((job) => job.id === id && terminal(job))
+    ? jobs.filter((job) => job.id !== id)
+    : jobs;
+}
+
 export function retryJob(
   job: Job,
   id: string = crypto.randomUUID(),
@@ -139,6 +152,10 @@ export function limitHistory(jobs: Job[]): Job[] {
       .slice(0, 100),
   );
   return jobs.filter((job) => !terminal(job) || retained.has(job));
+}
+
+export function terminalJobsLatestFirst(jobs: Job[]): Job[] {
+  return jobs.filter(terminal).sort((left, right) => timestamp(right) - timestamp(left));
 }
 
 export function loadJobs(storage: Pick<Storage, "getItem">): Job[] {

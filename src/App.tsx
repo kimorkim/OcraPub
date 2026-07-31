@@ -10,9 +10,11 @@ import {
   loadJobs,
   nextQueuedJob,
   removeQueuedJob,
+  removeTerminalJob,
   retryJob,
   saveJobs,
   startJob,
+  terminalJobsLatestFirst,
   type ConvertResult,
   type DeviceMode,
   type Job,
@@ -20,19 +22,16 @@ import {
   type OutputMode,
   type ProgressEvent,
   type RuntimeInfo,
+  type RuntimeOptions,
 } from "./jobQueue";
 
 type View = "convert" | "history" | "settings";
-type RuntimeOptions = {
-  llamaServerPath?: string;
-  llamaModelPath?: string;
-  llamaMmprojPath?: string;
-};
 type Settings = {
   device: DeviceMode;
   outputMode: OutputMode;
   outputDir: string;
   runtimeOptions: RuntimeOptions;
+  splitByHr: boolean;
 };
 
 const INSPECTOR_ID = "job-settings-panel";
@@ -42,6 +41,7 @@ const DEFAULT_SETTINGS: Settings = {
   outputMode: "markdown",
   outputDir: "",
   runtimeOptions: {},
+  splitByHr: false,
 };
 
 const NAV_ITEMS: { id: View; label: string }[] = [
@@ -79,6 +79,7 @@ function loadSettings(): Settings {
         ...(typeof options.llamaModelPath === "string" ? { llamaModelPath: options.llamaModelPath } : {}),
         ...(typeof options.llamaMmprojPath === "string" ? { llamaMmprojPath: options.llamaMmprojPath } : {}),
       },
+      splitByHr: stored.splitByHr === true,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -97,6 +98,7 @@ export default function App() {
   const [outputMode, setOutputMode] = useState(savedSettings.outputMode);
   const [outputDir, setOutputDir] = useState(savedSettings.outputDir);
   const [runtimeOptions, setRuntimeOptions] = useState(savedSettings.runtimeOptions);
+  const [splitByHr, setSplitByHr] = useState(savedSettings.splitByHr);
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -107,7 +109,7 @@ export default function App() {
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
   const queuedJobs = jobs.filter((job) => job.status === "queued");
   const runningJobs = jobs.filter((job) => job.status === "running");
-  const historyJobs = jobs.filter((job) => job.status === "completed" || job.status === "failed");
+  const historyJobs = terminalJobsLatestFirst(jobs);
   const currentJob = runningJobs[0] ?? queuedJobs[0];
   const runtimeLabel = runtimeInfo
     ? `PaddleOCR-VL-1.6 · ${
@@ -138,6 +140,8 @@ export default function App() {
   const processJob = async (job: Job): Promise<JobCompletion> => {
     const title = job.sourceName.replace(/\.(pdf|md)$/i, "");
     const epubOutputPath = outputFilePath(job, "epub");
+    const jobRuntimeOptions = job.runtimeOptions ?? runtimeOptions;
+    const jobSplitByHr = job.splitByHr ?? splitByHr;
 
     if (job.sourceType === "md") {
       if (job.outputMode === "markdown") return { markdownPath: job.sourcePath };
@@ -146,7 +150,7 @@ export default function App() {
           markdownPath: job.sourcePath,
           outputEpubPath: epubOutputPath,
           title,
-          splitByHr: false,
+          splitByHr: jobSplitByHr,
         },
       });
       return { markdownPath: job.sourcePath, epubPath };
@@ -159,13 +163,13 @@ export default function App() {
         outputDir: job.outputDir,
         outputStem: title,
         device: job.device,
-        runtimeOptions,
+        runtimeOptions: jobRuntimeOptions,
         ...(job.outputMode === "markdown-epub"
           ? {
               epub: {
                 outputPath: epubOutputPath,
                 title,
-                splitByHr: false,
+                splitByHr: jobSplitByHr,
               },
             }
           : {}),
@@ -265,17 +269,19 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem(
       SETTINGS_STORAGE_KEY,
-      JSON.stringify({ device, outputMode, outputDir, runtimeOptions }),
+      JSON.stringify({ device, outputMode, outputDir, runtimeOptions, splitByHr }),
     );
-  }, [device, outputMode, outputDir, runtimeOptions]);
+  }, [device, outputMode, outputDir, runtimeOptions, splitByHr]);
 
   useEffect(() => {
     setJobs((current) =>
       current.map((job) =>
-        job.status === "queued" ? { ...job, device, outputMode, outputDir } : job,
+        job.status === "queued"
+          ? { ...job, device, outputMode, outputDir, runtimeOptions, splitByHr }
+          : job,
       ),
     );
-  }, [device, outputMode, outputDir]);
+  }, [device, outputMode, outputDir, runtimeOptions, splitByHr]);
 
   useEffect(() => {
     const probeId = ++runtimeProbeIdRef.current;
@@ -344,6 +350,8 @@ export default function App() {
             outputMode,
             outputDir,
             device,
+            runtimeOptions,
+            splitByHr,
             status: "queued",
             progress: 0,
             message: "대기 중",
@@ -360,6 +368,15 @@ export default function App() {
     try {
       const selected = await open({ directory: true, multiple: false });
       if (typeof selected === "string") setOutputDir(selected);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const openDocument = async (path: string) => {
+    try {
+      await invoke("open_local_document", { path });
+      setNotice(null);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : String(error));
     }
@@ -522,43 +539,82 @@ export default function App() {
                 <h2 id="history-title">최근 작업</h2>
                 <span className="queue-count">{historyJobs.length}</span>
               </div>
+              {notice ? (
+                <p className="queue-notice" role="status">
+                  {notice}
+                </p>
+              ) : null}
               <div className="job-list">
-                {historyJobs.map((job) => (
-                  <article className="job-row history-row" key={job.id}>
-                    <div className="file-icon completed">
-                      <Icon name="file" size={20} />
-                    </div>
-                    <div className="job-details">
-                      <div className="job-title-line">
-                        <h3>{job.sourceName}</h3>
-                        <span className={`status-badge ${job.status}`}>{STATUS_LABELS[job.status]}</span>
+                {historyJobs.map((job) => {
+                  const completedAt = job.completedAt ?? job.createdAt;
+                  const resultPath = job.markdownPath ?? job.epubPath;
+                  const runtime = job.runtime
+                    ? `${job.runtime.runtime.toUpperCase()} · ${job.runtime.device}`
+                    : job.device.toUpperCase();
+                  return (
+                    <article className="job-row history-row" key={job.id}>
+                      <div className={job.status === "completed" ? "file-icon completed" : "file-icon failed"}>
+                        <Icon name="file" size={20} />
                       </div>
-                      <p className="job-path">{job.markdownPath ?? job.error}</p>
-                      <div className="job-meta">
-                        <span>2026. 7. 30.</span>
-                        <span>6분 12초</span>
-                        <span>CPU</span>
+                      <div className="job-details">
+                        <div className="job-title-line">
+                          <h3 title={job.sourcePath}>{job.sourceName}</h3>
+                          <span className={`status-badge ${job.status}`}>{STATUS_LABELS[job.status]}</span>
+                        </div>
+                        <div className="job-meta">
+                          <time dateTime={completedAt}>{new Date(completedAt).toLocaleString("ko-KR")}</time>
+                          <span>{runtime}</span>
+                        </div>
+                        {job.markdownPath || job.epubPath ? (
+                          <div className="output-badges" aria-label="생성된 결과">
+                            {job.markdownPath ? <span>Markdown</span> : null}
+                            {job.epubPath ? <span>EPUB</span> : null}
+                          </div>
+                        ) : null}
+                        {job.error ? <p className="history-error">{job.error}</p> : null}
                       </div>
-                    </div>
-                    <div className="row-actions">
-                      <button className="icon-button" type="button" aria-label="결과 폴더 열기" title="결과 폴더 열기">
-                        <Icon name="folder" size={17} />
-                      </button>
-                      <button
-                        className="icon-button"
-                        type="button"
-                        aria-label="같은 설정으로 재시도"
-                        title="재시도"
-                        onClick={() => setJobs((current) => [...current, retryJob(job)])}
-                      >
-                        <Icon name="retry" size={17} />
-                      </button>
-                      <button className="icon-button" type="button" aria-label="기록 삭제" title="기록 삭제">
-                        <Icon name="trash" size={17} />
-                      </button>
-                    </div>
-                  </article>
-                ))}
+                      <div className="row-actions">
+                        <button
+                          className="history-action"
+                          type="button"
+                          onClick={() => void openDocument(job.sourcePath)}
+                        >
+                          원본 열기
+                        </button>
+                        <button
+                          className="history-action"
+                          type="button"
+                          disabled={!resultPath}
+                          onClick={() => resultPath && void openDocument(resultPath)}
+                        >
+                          결과 열기
+                        </button>
+                        <button
+                          className="history-action"
+                          type="button"
+                          onClick={() =>
+                            setJobs((current) => [
+                              ...current,
+                              retryJob(job, crypto.randomUUID()),
+                            ])
+                          }
+                        >
+                          재시도
+                        </button>
+                        <button
+                          className="history-action danger"
+                          type="button"
+                          onClick={() =>
+                            setJobs((current) => removeTerminalJob(current, job.id))
+                          }
+                        >
+                          기록 삭제
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+                {historyJobs.length === 0 ? <p className="empty-state">변환 기록이 없습니다.</p> : null}
               </div>
             </section>
           </>
@@ -574,18 +630,101 @@ export default function App() {
               </div>
             </header>
             <section className="settings-grid" aria-label="런타임 설정">
-              <article className="workspace-panel settings-card">
-                <span className="setting-kicker">OCR 엔진</span>
-                <h2>PaddleOCR-VL-1.6</h2>
-                <p>문서 구조와 텍스트를 로컬 환경에서 분석합니다.</p>
-                <span className="runtime-state success">● 준비됨</span>
+              <article className="workspace-panel settings-card settings-form">
+                <h2>변환 기본값</h2>
+                <div className="settings-field">
+                  <span className="setting-label">실행 장치</span>
+                  <div className="segmented-control three">
+                    {(["auto", "cpu", "gpu"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={device === mode ? "selected" : ""}
+                        aria-pressed={device === mode}
+                        onClick={() => updateDevice(mode)}
+                      >
+                        {mode === "auto" ? "자동" : mode.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="settings-field">
+                  <span className="setting-label">출력 형식</span>
+                  <div className="segmented-control">
+                    <button
+                      type="button"
+                      className={outputMode === "markdown" ? "selected" : ""}
+                      aria-pressed={outputMode === "markdown"}
+                      onClick={() => setOutputMode("markdown")}
+                    >
+                      Markdown
+                    </button>
+                    <button
+                      type="button"
+                      className={outputMode === "markdown-epub" ? "selected" : ""}
+                      aria-pressed={outputMode === "markdown-epub"}
+                      onClick={() => setOutputMode("markdown-epub")}
+                    >
+                      Markdown + EPUB
+                    </button>
+                  </div>
+                </div>
+                <div className="settings-field">
+                  <span className="setting-label">출력 폴더</span>
+                  <button
+                    className="path-field"
+                    type="button"
+                    onClick={chooseOutputDir}
+                    title={outputDir || undefined}
+                  >
+                    <Icon name="folder" size={17} />
+                    <span>{outputDir || "폴더 선택"}</span>
+                  </button>
+                </div>
+                <label className="checkbox-setting">
+                  <input
+                    type="checkbox"
+                    checked={splitByHr}
+                    onChange={(event) => setSplitByHr(event.target.checked)}
+                  />
+                  <span>
+                    <strong>XHTML 분할</strong>
+                    <small>가로줄을 기준으로 EPUB 문서를 나눕니다.</small>
+                  </span>
+                </label>
               </article>
-              <article className="workspace-panel settings-card">
-                <span className="setting-kicker">실행 장치</span>
-                <h2>{runtimeLabel}</h2>
-                <p>사용 가능한 가속기를 확인하고 적합한 런타임을 선택합니다.</p>
+              <article className="workspace-panel settings-card settings-form">
+                <span className="setting-kicker">PaddleOCR-VL-1.6</span>
+                <h2>Windows 로컬 런타임</h2>
+                <label className="settings-field">
+                  <span className="setting-label">llama-server 실행 파일</span>
+                  <input
+                    type="text"
+                    value={runtimeOptions.llamaServerPath ?? ""}
+                    placeholder="llama-server.exe 경로"
+                    onChange={(event) => updateRuntimeOption("llamaServerPath", event.target.value)}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span className="setting-label">GGUF 모델</span>
+                  <input
+                    type="text"
+                    value={runtimeOptions.llamaModelPath ?? ""}
+                    placeholder=".gguf 파일 경로"
+                    onChange={(event) => updateRuntimeOption("llamaModelPath", event.target.value)}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span className="setting-label">mmproj 파일</span>
+                  <input
+                    type="text"
+                    value={runtimeOptions.llamaMmprojPath ?? ""}
+                    placeholder="mmproj .gguf 파일 경로"
+                    onChange={(event) => updateRuntimeOption("llamaMmprojPath", event.target.value)}
+                  />
+                </label>
                 <span className={`runtime-state ${runtimeState === "준비됨" ? "success" : "warning"}`}>
-                  {runtimeState}
+                  {runtimeLabel} · {runtimeState}
                 </span>
               </article>
             </section>

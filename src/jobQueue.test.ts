@@ -6,9 +6,11 @@ import {
   loadJobs,
   nextQueuedJob,
   removeQueuedJob,
+  removeTerminalJob,
   restoreJobs,
   retryJob,
   startJob,
+  terminalJobsLatestFirst,
   type Job,
 } from "./jobQueue.ts";
 
@@ -105,4 +107,22 @@ test("only queued jobs can be removed", () => {
     const jobs = [job(status, status)];
     assert.equal(removeQueuedJob(jobs, status), jobs);
   }
+});
+
+test("terminal history is ordered latest-first", () => {
+  const older = { ...job("older", "completed"), completedAt: "2026-07-31T01:00:00.000Z" };
+  const newer = { ...job("newer", "failed"), completedAt: "2026-07-31T02:00:00.000Z" };
+
+  assert.deepEqual(
+    terminalJobsLatestFirst([older, job("queued"), newer]).map(({ id }) => id),
+    ["newer", "older"],
+  );
+});
+
+test("record deletion removes terminal metadata only", () => {
+  const running = job("running", "running");
+  const completed = job("completed", "completed");
+
+  assert.deepEqual(removeTerminalJob([running, completed], completed.id), [running]);
+  assert.equal(removeTerminalJob([running], running.id)[0], running);
 });

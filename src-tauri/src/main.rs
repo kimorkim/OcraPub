@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
+use tauri_plugin_opener::OpenerExt;
 
 static CONVERSION_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -650,14 +651,42 @@ fn load_markdown(path: String) -> Result<String, String> {
     read_markdown_from_path(Path::new(&path))
 }
 
+fn canonical_document_path(path: &Path) -> Result<PathBuf, String> {
+    let path = fs::canonicalize(path).map_err(|e| format!("Document path is invalid: {e}"))?;
+    if !path.is_file() {
+        return Err("Document path must be an existing regular file.".to_string());
+    }
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(extension.as_deref(), Some("pdf" | "md" | "epub")) {
+        return Err("Only PDF, Markdown, and EPUB documents can be opened.".to_string());
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+fn open_local_document(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let path = canonical_document_path(Path::new(&path))?
+        .to_str()
+        .ok_or_else(|| "Document path is not valid Unicode.".to_string())?
+        .to_owned();
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             detect_ocr_runtime,
             convert_pdf_to_markdown,
             export_markdown_to_epub,
-            load_markdown
+            load_markdown,
+            open_local_document
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -777,6 +806,51 @@ mod tests {
         assert_eq!(read_child_stderr(&stderr_path), "pipeline failed");
         fs::write(&stderr_path, b"pipeline failed: \xff").unwrap();
         assert_eq!(read_child_stderr(&stderr_path), "pipeline failed: �");
+
+        fs::remove_dir_all(&test_dir).unwrap();
+    }
+
+    #[test]
+    fn canonicalizes_supported_local_documents() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "ocra-open-document-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&test_dir).unwrap();
+
+        for extension in ["pdf", "MD", "epub"] {
+            let path = test_dir.join(format!("document.{extension}"));
+            fs::write(&path, "").unwrap();
+            assert_eq!(
+                canonical_document_path(&path).unwrap(),
+                fs::canonicalize(path).unwrap()
+            );
+        }
+
+        fs::remove_dir_all(&test_dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_document_paths() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "ocra-reject-document-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&test_dir).unwrap();
+        let unsupported = test_dir.join("document.txt");
+        fs::write(&unsupported, "").unwrap();
+
+        assert!(canonical_document_path(&test_dir.join("missing.pdf")).is_err());
+        assert!(canonical_document_path(&test_dir).is_err());
+        assert!(canonical_document_path(&unsupported).is_err());
 
         fs::remove_dir_all(&test_dir).unwrap();
     }
