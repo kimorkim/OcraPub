@@ -1,50 +1,39 @@
 :root {
-  color-scheme: light dark;
-  --bg: #0a0d14;
-  --bg-elev: #0f1420;
-  --surface: #141a28;
-  --surface-strong: #1c2436;
-  --surface-muted: #0c111b;
-  --text: #e7ecf4;
-  --text-muted: #8f9bb2;
-  --accent: #2f6cff;
-  --accent-strong: #4a7dff;
-  --accent-ink: #e8f0ff;
-  --danger: #ff6b6b;
-  --border: rgba(231, 236, 244, 0.08);
-  --shadow: 0 18px 40px rgba(3, 6, 14, 0.5);
-  --radius-xl: 26px;
-  --radius-lg: 18px;
-  --radius-md: 12px;
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-muted: #f0f2f5;
+  --text: #18202b;
+  --text-muted: #687385;
+  --accent: #4263eb;
+  --accent-hover: #3451c7;
+  --accent-ink: #fff;
+  --success: #16835f;
+  --warning: #b26a00;
+  --danger: #c43d4b;
+  --border: #dfe3e8;
+  --focus: #6d83ff;
   --radius-sm: 8px;
-  --space-1: 6px;
-  --space-2: 10px;
-  --space-3: 16px;
-  --space-4: 24px;
-  --space-5: 32px;
-  --space-6: 40px;
-  --space-7: 56px;
-  --font-display: "DIN Condensed", "Avenir Next Condensed", "Bebas Neue", sans-serif;
-  --font-body: "IBM Plex Sans", "Source Sans 3", "Avenir Next", "Helvetica Neue", sans-serif;
-  --font-mono: "JetBrains Mono", "Iosevka", "SF Mono", ui-monospace, monospace;
-  --text-xs: 12px;
-  --text-sm: 14px;
-  --text-md: 16px;
-  --text-lg: 20px;
-  --text-xl: 28px;
-  --text-xxl: 36px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --font-body: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
-@media (prefers-color-scheme: light) {
+@media (prefers-color-scheme: dark) {
   :root {
-    --bg: #eff2f7;
-    --bg-elev: #ffffff;
-    --surface: #ffffff;
-    --surface-strong: #e9eef7;
-    --surface-muted: #dfe6f2;
-    --text: #121824;
-    --text-muted: #596479;
-    --border: rgba(18, 24, 36, 0.08);
-    --shadow: 0 18px 40px rgba(18, 24, 36, 0.12);
+    color-scheme: dark;
+    --bg: #111318;
+    --surface: #191c23;
+    --surface-muted: #22262f;
+    --text: #eef1f6;
+    --text-muted: #a8b0bf;
+    --accent: #8fa0ff;
+    --accent-hover: #a5b1ff;
+    --accent-ink: #111318;
+    --success: #54c69b;
+    --warning: #f0ad4e;
+    --danger: #ff7b88;
+    --border: #343944;
+    --focus: #8fa0ff;
   }
 }
