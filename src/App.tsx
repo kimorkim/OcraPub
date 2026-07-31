@@ -10,6 +10,7 @@ import {
   loadJobs,
   nextQueuedJob,
   removeQueuedJob,
+  retryJob,
   saveJobs,
   startJob,
   type ConvertResult,
@@ -543,7 +544,13 @@ export default function App() {
                       <button className="icon-button" type="button" aria-label="결과 폴더 열기" title="결과 폴더 열기">
                         <Icon name="folder" size={17} />
                       </button>
-                      <button className="icon-button" type="button" aria-label="같은 설정으로 재시도" title="재시도">
+                      <button
+                        className="icon-button"
+                        type="button"
+                        aria-label="같은 설정으로 재시도"
+                        title="재시도"
+                        onClick={() => setJobs((current) => [...current, retryJob(job)])}
+                      >
                         <Icon name="retry" size={17} />
                       </button>
                       <button className="icon-button" type="button" aria-label="기록 삭제" title="기록 삭제">
