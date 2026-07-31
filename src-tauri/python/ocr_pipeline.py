@@ -1,15 +1,90 @@
 import argparse
+import importlib.util
 import glob
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import traceback
+from dataclasses import asdict, dataclass
 
 
 PIPELINE_VERSION = "v1.6"
 MODEL_NAME = "PaddlePaddle/PaddleOCR-VL-1.6"
+
+
+@dataclass(frozen=True)
+class RuntimeInfo:
+    runtime: str
+    device: str
+    experimental: bool = False
+    warning: str | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _cuda_device() -> str | None:
+    try:
+        import paddle
+
+        if not paddle.is_compiled_with_cuda() or not paddle.device.cuda.device_count():
+            return None
+        return paddle.device.cuda.get_device_name(0)
+    except Exception:
+        return None
+
+
+def _mlx_available() -> bool:
+    return importlib.util.find_spec("mlx_vlm") is not None
+
+
+def _llama_vulkan_device(options: dict) -> str | None:
+    paths = (
+        options.get("llamaServerPath"),
+        options.get("llamaModelPath"),
+        options.get("llamaMmprojPath"),
+    )
+    if not all(paths) or not all(os.path.isfile(path) for path in paths):
+        return None
+    try:
+        result = subprocess.run(
+            [paths[0], "--list-devices"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    return next((line for line in result.stdout.splitlines() if "Vulkan" in line or "AMD" in line), None)
+
+
+def resolve_runtime(requested: str, options: dict | None = None, platform_name: str | None = None) -> RuntimeInfo:
+    requested = requested if requested in {"auto", "cpu", "gpu"} else "auto"
+    platform_name = platform_name or sys.platform
+    options = options or {}
+    if requested == "cpu":
+        return RuntimeInfo("cpu", "CPU")
+    cuda = _cuda_device()
+    if cuda:
+        return RuntimeInfo("cuda", cuda)
+    if platform_name == "darwin" and _mlx_available():
+        return RuntimeInfo("mlx", "Apple Silicon / Metal")
+    if platform_name == "win32":
+        vulkan = _llama_vulkan_device(options)
+        if vulkan:
+            return RuntimeInfo("vulkan", vulkan, experimental=True)
+    warning = (
+        "Requested GPU runtime is unavailable; using CPU. Configure CUDA or valid llama-server and GGUF paths for Windows AMD Vulkan."
+        if requested == "gpu"
+        else None
+    )
+    return RuntimeInfo("cpu", "CPU", warning=warning)
 
 
 def _write_progress(path: str | None, page: int, total: int) -> None:
