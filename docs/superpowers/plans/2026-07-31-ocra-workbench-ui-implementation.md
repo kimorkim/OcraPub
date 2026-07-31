@@ -65,6 +65,7 @@ export type ConvertResult = {
   markdownPath: string;
   markdown: string;
   outputDir: string;
+  epubPath: string | null;
   warning: string | null;
   runtime: RuntimeInfo;
 };
@@ -468,7 +469,7 @@ For Markdown:
 - load content only when EPUB output is selected;
 - skip OCR entirely.
 
-If `outputMode === "markdown-epub"`, invoke EPUB export after Markdown is ready. Mark the job completed only after all requested output formats succeed.
+For PDF jobs with `outputMode === "markdown-epub"`, include `epub: { outputPath, title, splitByHr }` in the conversion request, with `outputPath` inside the job's `outputDir`. This keeps Markdown, images, and EPUB in the runtime's single atomic promotion. For Markdown source jobs, invoke EPUB export after loading the source Markdown. Mark the job completed only after all requested output formats succeed.
 
 - [ ] **Step 6: Persist after every terminal transition**
 
