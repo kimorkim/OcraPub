@@ -77,6 +77,7 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const inspectorTriggerRef = useRef<HTMLButtonElement>(null);
   const inspectorCloseRef = useRef<HTMLButtonElement>(null);
+  const runtimeProbeIdRef = useRef(0);
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
   const queuedJobs = jobs.filter((job) => job.status === "queued");
   const runningJobs = jobs.filter((job) => job.status === "running");
@@ -137,7 +138,7 @@ export default function App() {
   }, [device, outputMode, outputDir]);
 
   useEffect(() => {
-    let cancelled = false;
+    const probeId = ++runtimeProbeIdRef.current;
     setRuntimeInfo(null);
     setRuntimeError(null);
     invoke<RuntimeInfo>("detect_ocr_runtime", {
@@ -145,16 +146,16 @@ export default function App() {
       runtimeOptions,
     })
       .then((info) => {
-        if (!cancelled) setRuntimeInfo(info);
+        if (probeId === runtimeProbeIdRef.current) setRuntimeInfo(info);
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
+        if (probeId === runtimeProbeIdRef.current) {
           setRuntimeInfo(null);
           setRuntimeError(error instanceof Error ? error.message : String(error));
         }
       });
     return () => {
-      cancelled = true;
+      if (probeId === runtimeProbeIdRef.current) runtimeProbeIdRef.current += 1;
     };
   }, [device, runtimeOptions]);
 
@@ -225,7 +226,18 @@ export default function App() {
   };
 
   const updateRuntimeOption = (key: keyof RuntimeOptions, value: string) => {
+    runtimeProbeIdRef.current += 1;
+    setRuntimeInfo(null);
+    setRuntimeError(null);
     setRuntimeOptions((current) => ({ ...current, [key]: value || undefined }));
+  };
+
+  const updateDevice = (mode: DeviceMode) => {
+    if (mode === device) return;
+    runtimeProbeIdRef.current += 1;
+    setRuntimeInfo(null);
+    setRuntimeError(null);
+    setDevice(mode);
   };
 
   return (
@@ -494,7 +506,7 @@ export default function App() {
                   type="button"
                   className={device === mode ? "selected" : ""}
                   aria-pressed={device === mode}
-                  onClick={() => setDevice(mode)}
+                  onClick={() => updateDevice(mode)}
                 >
                   {mode === "auto" ? "자동" : mode.toUpperCase()}
                 </button>
