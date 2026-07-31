@@ -468,7 +468,9 @@ export default function App() {
               <div className="section-heading">
                 <div>
                   <h2 id="queue-title">작업 큐</h2>
-                  <p>실행 중 {runningJobs.length}개 · 대기 {queuedJobs.length}개</p>
+                  <p aria-live="polite" aria-atomic="true">
+                    실행 중 {runningJobs.length}개 · 대기 {queuedJobs.length}개
+                  </p>
                 </div>
                 <span className="queue-count">{activeJobs.length}</span>
               </div>
@@ -485,7 +487,7 @@ export default function App() {
                     </div>
                     <div className="job-details">
                       <div className="job-title-line">
-                        <h3>{job.sourceName}</h3>
+                        <h3 title={job.sourcePath}>{job.sourceName}</h3>
                         <span className={`status-badge ${job.status}`}>{STATUS_LABELS[job.status]}</span>
                       </div>
                       <p className="job-path">{job.sourcePath}</p>
@@ -498,7 +500,15 @@ export default function App() {
                           <span>{job.etaSeconds === null ? "남은 시간 계산 중" : `약 ${job.etaSeconds}초 남음`}</span>
                         ) : null}
                       </div>
-                      <progress aria-label={`${job.sourceName} 진행률`} max="100" value={job.progress}>
+                      <progress
+                        role="progressbar"
+                        aria-label={`${job.sourceName} 진행률`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={job.progress}
+                        max={100}
+                        value={job.progress}
+                      >
                         {job.progress}%
                       </progress>
                     </div>

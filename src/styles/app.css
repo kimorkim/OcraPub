@@ -23,8 +23,8 @@ input {
   font: inherit;
 }
 
-button:focus-visible {
-  outline: 3px solid var(--focus);
+:where(button, input, select, [tabindex]):focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--focus) 65%, transparent);
   outline-offset: 2px;
 }
 
@@ -432,7 +432,7 @@ button:focus-visible {
 }
 
 .history-action {
-  min-height: 34px;
+  min-height: 40px;
   padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
