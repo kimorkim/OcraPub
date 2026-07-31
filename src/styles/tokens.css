@@ -7,6 +7,7 @@
   --text-muted: #687385;
   --accent: #4263eb;
   --accent-hover: #3451c7;
+  --accent-ink: #fff;
   --success: #16835f;
   --warning: #b26a00;
   --danger: #c43d4b;
@@ -26,6 +27,9 @@
     --surface-muted: #22262f;
     --text: #eef1f6;
     --text-muted: #a8b0bf;
+    --accent: #8fa0ff;
+    --accent-hover: #a5b1ff;
+    --accent-ink: #111318;
     --success: #54c69b;
     --warning: #f0ad4e;
     --danger: #ff7b88;

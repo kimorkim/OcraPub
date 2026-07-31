@@ -142,6 +142,29 @@ class PipelineConfigurationTests(unittest.TestCase):
         self.assertEqual(kwargs["vl_rec_server_url"], "http://127.0.0.1:8112/v1")
 
 
+class ImageRewriteTests(unittest.TestCase):
+    def test_rewrites_markdown_and_html_image_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            page_dir = pathlib.Path(directory, "page")
+            output_dir = pathlib.Path(directory, "output")
+            page_dir.mkdir()
+            pathlib.Path(page_dir, "markdown.png").write_bytes(b"markdown")
+            pathlib.Path(page_dir, "html.jpg").write_bytes(b"html")
+
+            rewritten = ocr_pipeline._rewrite_images(
+                '![diagram](markdown.png)\n<img alt="scan" src="html.jpg">',
+                str(page_dir),
+                str(output_dir),
+                3,
+                None,
+            )
+
+            self.assertEqual(
+                rewritten,
+                '![diagram](imgs/p0003_markdown.png)\n<img alt="scan" src="imgs/p0003_html.jpg">',
+            )
+
+
 class PipelineRunTests(unittest.TestCase):
     def test_cpu_smoke_fixture_writes_table_markdown_and_final_progress(self):
         fake = FakePipeline()

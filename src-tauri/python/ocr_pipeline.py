@@ -264,8 +264,8 @@ def _rewrite_images(markdown: str, page_dir: str, output_dir: str, page_index: i
                 return match.group(0)
         return match.group(0).replace(raw, f"{image_dir_name}/{target_name}")
 
-    md = re.sub(r"!\[[^\\]]*\\]\\(([^)]+)\\)", replace_match, markdown)
-    md = re.sub(r"<img\\s+[^>]*src=\\\\?[\"']([^\"']+)\\\\?[\"'][^>]*>", replace_match, md)
+    md = re.sub(r"!\[[^\]]*\]\(([^)]+)\)", replace_match, markdown)
+    md = re.sub(r"<img\s+[^>]*src=[\"']([^\"']+)[\"'][^>]*>", replace_match, md)
     for base in search_dirs:
         for root, _dirs, files in os.walk(base):
             for file_name in files:

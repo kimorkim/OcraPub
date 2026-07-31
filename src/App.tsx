@@ -736,6 +736,9 @@ export default function App() {
                 <span className={`runtime-state ${runtimeState === "준비됨" ? "success" : "warning"}`}>
                   {runtimeLabel} · {runtimeState}
                 </span>
+                {runtimeInfo?.warning || runtimeError ? (
+                  <p className="runtime-warning">{runtimeInfo?.warning ?? runtimeError}</p>
+                ) : null}
               </article>
             </section>
           </>
