@@ -1,60 +1,36 @@
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState } from "react";
 import appIcon from "./assets/app-icon.png";
 import Icon from "./components/Icon";
-import type { Job } from "./jobQueue";
+import type { DeviceMode, Job, OutputMode, RuntimeInfo } from "./jobQueue";
 
 type View = "convert" | "history" | "settings";
+type RuntimeOptions = {
+  llamaServerPath?: string;
+  llamaModelPath?: string;
+  llamaMmprojPath?: string;
+};
+type Settings = {
+  device: DeviceMode;
+  outputMode: OutputMode;
+  outputDir: string;
+  runtimeOptions: RuntimeOptions;
+};
 
 const INSPECTOR_ID = "job-settings-panel";
+const SETTINGS_STORAGE_KEY = "ocra.settings.v1";
+const DEFAULT_SETTINGS: Settings = {
+  device: "auto",
+  outputMode: "markdown",
+  outputDir: "",
+  runtimeOptions: {},
+};
 
 const NAV_ITEMS: { id: View; label: string }[] = [
   { id: "convert", label: "변환" },
   { id: "history", label: "기록" },
   { id: "settings", label: "설정" },
-];
-
-const JOBS: Job[] = [
-  {
-    id: "sample-running",
-    sourcePath: "C:\\문서\\2026_연구보고서.pdf",
-    sourceName: "2026_연구보고서.pdf",
-    sourceType: "pdf",
-    outputMode: "markdown-epub",
-    outputDir: "C:\\문서\\OCRA",
-    device: "auto",
-    status: "running",
-    progress: 62,
-    message: "48 / 78 페이지 · 약 3분 남음",
-    createdAt: "2026-07-31T09:00:00.000Z",
-  },
-  {
-    id: "sample-queued",
-    sourcePath: "C:\\문서\\회의자료.pdf",
-    sourceName: "회의자료.pdf",
-    sourceType: "pdf",
-    outputMode: "markdown",
-    outputDir: "C:\\문서\\OCRA",
-    device: "auto",
-    status: "queued",
-    progress: 0,
-    message: "대기 중",
-    createdAt: "2026-07-31T09:03:00.000Z",
-  },
-  {
-    id: "sample-completed",
-    sourcePath: "C:\\문서\\제품안내서.pdf",
-    sourceName: "제품안내서.pdf",
-    sourceType: "pdf",
-    outputMode: "markdown",
-    outputDir: "C:\\문서\\OCRA",
-    device: "cpu",
-    status: "completed",
-    progress: 100,
-    message: "완료",
-    createdAt: "2026-07-30T05:20:00.000Z",
-    completedAt: "2026-07-30T05:26:00.000Z",
-    markdownPath: "C:\\문서\\OCRA\\제품안내서.md",
-  },
 ];
 
 const STATUS_LABELS: Record<Job["status"], string> = {
@@ -64,14 +40,73 @@ const STATUS_LABELS: Record<Job["status"], string> = {
   failed: "실패",
 };
 
+function loadSettings(): Settings {
+  try {
+    const stored = JSON.parse(
+      window.localStorage.getItem(SETTINGS_STORAGE_KEY) ?? "{}",
+    ) as Partial<Settings>;
+    const options =
+      stored.runtimeOptions && typeof stored.runtimeOptions === "object" ? stored.runtimeOptions : {};
+    return {
+      device: stored.device === "cpu" || stored.device === "gpu" ? stored.device : "auto",
+      outputMode: stored.outputMode === "markdown-epub" ? stored.outputMode : "markdown",
+      outputDir: typeof stored.outputDir === "string" ? stored.outputDir : "",
+      runtimeOptions: {
+        ...(typeof options.llamaServerPath === "string" ? { llamaServerPath: options.llamaServerPath } : {}),
+        ...(typeof options.llamaModelPath === "string" ? { llamaModelPath: options.llamaModelPath } : {}),
+        ...(typeof options.llamaMmprojPath === "string" ? { llamaMmprojPath: options.llamaMmprojPath } : {}),
+      },
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
 export default function App() {
+  const [savedSettings] = useState(loadSettings);
   const [view, setView] = useState<View>("convert");
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [isCompact, setIsCompact] = useState(() => window.matchMedia("(max-width: 979px)").matches);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [device, setDevice] = useState(savedSettings.device);
+  const [outputMode, setOutputMode] = useState(savedSettings.outputMode);
+  const [outputDir, setOutputDir] = useState(savedSettings.outputDir);
+  const [runtimeOptions, setRuntimeOptions] = useState(savedSettings.runtimeOptions);
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const inspectorTriggerRef = useRef<HTMLButtonElement>(null);
   const inspectorCloseRef = useRef<HTMLButtonElement>(null);
-  const activeJobs = JOBS.filter((job) => job.status === "queued" || job.status === "running");
-  const historyJobs = JOBS.filter((job) => job.status === "completed" || job.status === "failed");
+  const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
+  const queuedJobs = jobs.filter((job) => job.status === "queued");
+  const runningJobs = jobs.filter((job) => job.status === "running");
+  const historyJobs = jobs.filter((job) => job.status === "completed" || job.status === "failed");
+  const currentJob = runningJobs[0] ?? queuedJobs[0];
+  const runtimeLabel = runtimeInfo
+    ? `PaddleOCR-VL-1.6 · ${
+        runtimeInfo.runtime === "cuda"
+          ? "CUDA"
+          : runtimeInfo.runtime === "mlx"
+            ? "MLX"
+            : runtimeInfo.runtime === "vulkan"
+              ? "Vulkan · 실험적"
+              : "CPU"
+      }`
+    : `PaddleOCR-VL-1.6 · ${runtimeError ? "감지 실패" : "확인 중"}`;
+  let runtimeState = runtimeInfo ? "준비됨" : "확인 중";
+  if (runtimeError) {
+    runtimeState = "감지 실패";
+  } else if (runtimeInfo?.warning) {
+    runtimeState =
+      device === "gpu" && !runtimeOptions.llamaServerPath
+        ? "설치 필요"
+        : device === "gpu" && (!runtimeOptions.llamaModelPath || !runtimeOptions.llamaMmprojPath)
+          ? "모델 필요"
+          : runtimeInfo.runtime === "cpu"
+            ? "CPU로 전환됨"
+            : "GPU 초기화 실패";
+  }
+  const canStart = queuedJobs.length > 0 && queuedJobs.every((job) => Boolean(job.outputDir));
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 979px)");
@@ -85,6 +120,43 @@ export default function App() {
       inspectorCloseRef.current?.focus();
     }
   }, [inspectorOpen, isCompact]);
+
+  useEffect(() => {
+    window.localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({ device, outputMode, outputDir, runtimeOptions }),
+    );
+  }, [device, outputMode, outputDir, runtimeOptions]);
+
+  useEffect(() => {
+    setJobs((current) =>
+      current.map((job) =>
+        job.status === "queued" ? { ...job, device, outputMode, outputDir } : job,
+      ),
+    );
+  }, [device, outputMode, outputDir]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRuntimeInfo(null);
+    setRuntimeError(null);
+    invoke<RuntimeInfo>("detect_ocr_runtime", {
+      device,
+      runtimeOptions,
+    })
+      .then((info) => {
+        if (!cancelled) setRuntimeInfo(info);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setRuntimeInfo(null);
+          setRuntimeError(error instanceof Error ? error.message : String(error));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [device, runtimeOptions]);
 
   useEffect(() => {
     if (!inspectorOpen || !isCompact) {
@@ -104,6 +176,56 @@ export default function App() {
   const changeView = (nextView: View) => {
     setView(nextView);
     setInspectorOpen(false);
+  };
+
+  const addFiles = async () => {
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [{ name: "Documents", extensions: ["pdf", "md"] }],
+      });
+      const paths = typeof selected === "string" ? [selected] : selected ?? [];
+      const activePaths = new Set(activeJobs.map((job) => job.sourcePath));
+      const newPaths = paths.filter((path) => {
+        if (activePaths.has(path)) return false;
+        activePaths.add(path);
+        return true;
+      });
+      setNotice(newPaths.length < paths.length ? "이미 작업 큐에 있는 문서는 제외했습니다." : null);
+      setJobs((current) => [
+        ...current,
+        ...newPaths.map(
+          (sourcePath): Job => ({
+            id: crypto.randomUUID(),
+            sourcePath,
+            sourceName: sourcePath.split(/[\\/]/).pop() ?? sourcePath,
+            sourceType: /\.md$/i.test(sourcePath) ? "md" : "pdf",
+            outputMode,
+            outputDir,
+            device,
+            status: "queued",
+            progress: 0,
+            message: "대기 중",
+            createdAt: new Date().toISOString(),
+          }),
+        ),
+      ]);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const chooseOutputDir = async () => {
+    try {
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected === "string") setOutputDir(selected);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const updateRuntimeOption = (key: keyof RuntimeOptions, value: string) => {
+    setRuntimeOptions((current) => ({ ...current, [key]: value || undefined }));
   };
 
   return (
@@ -157,11 +279,11 @@ export default function App() {
                   <Icon name="settings" size={17} />
                   설정
                 </button>
-                <button className="button secondary" type="button">
+                <button className="button secondary" type="button" onClick={addFiles}>
                   <Icon name="add" size={17} />
                   파일 추가
                 </button>
-                <button className="button primary" type="button">
+                <button className="button primary" type="button" disabled={!canStart}>
                   <Icon name="play" size={17} />
                   변환 시작
                 </button>
@@ -172,10 +294,15 @@ export default function App() {
               <div className="section-heading">
                 <div>
                   <h2 id="queue-title">작업 큐</h2>
-                  <p>실행 중 1개 · 대기 1개</p>
+                  <p>실행 중 {runningJobs.length}개 · 대기 {queuedJobs.length}개</p>
                 </div>
                 <span className="queue-count">{activeJobs.length}</span>
               </div>
+              {notice ? (
+                <p className="queue-notice" role="status">
+                  {notice}
+                </p>
+              ) : null}
               <div className="job-list">
                 {activeJobs.map((job) => (
                   <article className="job-row" key={job.id}>
@@ -211,6 +338,9 @@ export default function App() {
                     )}
                   </article>
                 ))}
+                {activeJobs.length === 0 ? (
+                  <p className="empty-state">PDF 또는 Markdown 파일을 추가해 주세요.</p>
+                ) : null}
               </div>
             </section>
           </>
@@ -284,9 +414,11 @@ export default function App() {
               </article>
               <article className="workspace-panel settings-card">
                 <span className="setting-kicker">실행 장치</span>
-                <h2>자동 선택</h2>
+                <h2>{runtimeLabel}</h2>
                 <p>사용 가능한 가속기를 확인하고 적합한 런타임을 선택합니다.</p>
-                <span className="runtime-state">CPU · 감지됨</span>
+                <span className={`runtime-state ${runtimeState === "준비됨" ? "success" : "warning"}`}>
+                  {runtimeState}
+                </span>
               </article>
             </section>
           </>
@@ -325,42 +457,97 @@ export default function App() {
           <section className="inspector-section">
             <span className="setting-label">출력 형식</span>
             <div className="segmented-control" aria-label="출력 형식">
-              <span className="selected">Markdown</span>
-              <span>+ EPUB</span>
+              <button
+                type="button"
+                className={outputMode === "markdown" ? "selected" : ""}
+                aria-pressed={outputMode === "markdown"}
+                onClick={() => setOutputMode("markdown")}
+              >
+                Markdown
+              </button>
+              <button
+                type="button"
+                className={outputMode === "markdown-epub" ? "selected" : ""}
+                aria-pressed={outputMode === "markdown-epub"}
+                onClick={() => setOutputMode("markdown-epub")}
+              >
+                + EPUB
+              </button>
             </div>
           </section>
 
           <section className="inspector-section">
             <span className="setting-label">출력 폴더</span>
-            <div className="path-field">
+            <button className="path-field" type="button" onClick={chooseOutputDir} title={outputDir || undefined}>
               <Icon name="folder" size={17} />
-              <span>C:\문서\OCRA</span>
-            </div>
+              <span>{outputDir || "폴더 선택"}</span>
+            </button>
             <p className="setting-note">원본 파일명으로 결과를 자동 생성합니다.</p>
           </section>
 
           <section className="inspector-section">
             <span className="setting-label">실행 장치</span>
             <div className="segmented-control three" aria-label="실행 장치">
-              <span className="selected">자동</span>
-              <span>CPU</span>
-              <span>GPU</span>
+              {(["auto", "cpu", "gpu"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={device === mode ? "selected" : ""}
+                  aria-pressed={device === mode}
+                  onClick={() => setDevice(mode)}
+                >
+                  {mode === "auto" ? "자동" : mode.toUpperCase()}
+                </button>
+              ))}
             </div>
+            {runtimeInfo?.warning || runtimeError ? (
+              <p className="runtime-warning">{runtimeInfo?.warning ?? runtimeError}</p>
+            ) : null}
           </section>
 
-          <section className="runtime-card">
+          <section className="inspector-section runtime-paths">
+            <label>
+              <span className="setting-label">llama-server 실행 파일</span>
+              <input
+                type="text"
+                value={runtimeOptions.llamaServerPath ?? ""}
+                placeholder="설치 필요"
+                onChange={(event) => updateRuntimeOption("llamaServerPath", event.target.value)}
+              />
+            </label>
+            <label>
+              <span className="setting-label">GGUF 모델</span>
+              <input
+                type="text"
+                value={runtimeOptions.llamaModelPath ?? ""}
+                placeholder="모델 필요"
+                onChange={(event) => updateRuntimeOption("llamaModelPath", event.target.value)}
+              />
+            </label>
+            <label>
+              <span className="setting-label">mmproj 모델</span>
+              <input
+                type="text"
+                value={runtimeOptions.llamaMmprojPath ?? ""}
+                placeholder="모델 필요"
+                onChange={(event) => updateRuntimeOption("llamaMmprojPath", event.target.value)}
+              />
+            </label>
+          </section>
+
+          <section className={`runtime-card ${runtimeState === "준비됨" ? "success" : "warning"}`}>
             <div className="runtime-card-header">
-              <span className="runtime-dot" />
-              <strong>PaddleOCR-VL-1.6</strong>
+              <span className={`runtime-dot ${runtimeState === "준비됨" ? "" : "warning"}`} />
+              <strong>{runtimeLabel}</strong>
             </div>
             <dl>
               <div>
-                <dt>엔진</dt>
-                <dd>PaddleOCR-VL-1.6</dd>
+                <dt>상태</dt>
+                <dd>{runtimeState}</dd>
               </div>
               <div>
                 <dt>실제 장치</dt>
-                <dd>CPU</dd>
+                <dd>{runtimeInfo?.device || runtimeState}</dd>
               </div>
             </dl>
           </section>
@@ -368,13 +555,13 @@ export default function App() {
       ) : null}
 
       <footer className="status-bar" role="status" aria-live="polite">
-        <span className="status-ready">
-          <span className="runtime-dot" />
-          로컬 런타임 준비됨
+        <span className={`status-ready ${runtimeState === "준비됨" ? "" : "warning"}`}>
+          <span className={`runtime-dot ${runtimeState === "준비됨" ? "" : "warning"}`} />
+          {runtimeState}
         </span>
-        <span>PaddleOCR-VL-1.6 · CPU</span>
-        <span className="status-current">2026_연구보고서.pdf · 62%</span>
-        <span>전체 1 / 2</span>
+        <span>{runtimeLabel}</span>
+        <span className="status-current">{currentJob ? `${currentJob.sourceName} · ${currentJob.progress}%` : "대기 중"}</span>
+        <span>전체 {activeJobs.length}</span>
       </footer>
     </div>
   );
