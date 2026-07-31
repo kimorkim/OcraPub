@@ -1,5 +1,7 @@
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +44,29 @@ class SingleEngineTests(unittest.TestCase):
 
 
 class RuntimeSelectionTests(unittest.TestCase):
+    def test_probe_prints_only_runtime_json(self):
+        env = os.environ.copy()
+        env.update(OCRA_DEVICE="cpu", OCRA_RUNTIME_OPTIONS="{}")
+        result = subprocess.run(
+            [sys.executable, pathlib.Path(ocr_pipeline.__file__), "--probe"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "runtime": "cpu",
+                "device": "CPU",
+                "experimental": False,
+                "warning": None,
+            },
+        )
+        self.assertEqual(result.stderr, "")
+
     @patch.object(ocr_pipeline, "_cuda_device", return_value="NVIDIA RTX")
     def test_auto_prefers_cuda(self, _cuda):
         info = ocr_pipeline.resolve_runtime("auto", platform_name="win32")

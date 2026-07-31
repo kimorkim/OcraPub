@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { platform } from "@tauri-apps/plugin-os";
+import { basename, dirname } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import Button from "./components/Button";
 import Metric from "./components/Metric";
@@ -10,27 +10,33 @@ import StatusBanner from "./components/StatusBanner";
 import appIcon from "./assets/app-icon.png";
 
 type ConvertResult = {
-  markdown_path: string;
+  markdownPath: string;
   markdown: string;
-  output_dir: string;
-  warning?: string | null;
+  outputDir: string;
+  warning: string | null;
+  runtime: RuntimeInfo;
+};
+
+type RuntimeInfo = {
+  runtime: string;
+  device: string;
+  experimental: boolean;
+  warning: string | null;
 };
 
 type ProgressPayload = {
+  jobId: string;
   stage: string;
   message: string;
   progress: number;
-  elapsedSeconds?: number;
-  etaSeconds?: number;
+  elapsedSeconds: number;
+  etaSeconds: number | null;
 };
 
 export default function App() {
   const isTauri = typeof window !== "undefined" && Boolean((window as any).__TAURI__?.core);
   const [inputMode, setInputMode] = useState<"pdf" | "md">("pdf");
   const [deviceMode, setDeviceMode] = useState<"auto" | "cpu" | "gpu">("auto");
-  const [isMac, setIsMac] = useState(false);
-  const [backendMode, setBackendMode] = useState<"mlx" | "paddle" | "glm">("paddle");
-  const [glmApiKey, setGlmApiKey] = useState("");
   const [pdfPath, setPdfPath] = useState<string | null>(null);
   const [mdSourcePath, setMdSourcePath] = useState<string | null>(null);
   const [markdown, setMarkdown] = useState("");
@@ -72,6 +78,9 @@ export default function App() {
       return;
     }
     const unlistenPromise = listen<ProgressPayload>("ocr:progress", (event) => {
+      if (event.payload.jobId !== "single-job") {
+        return;
+      }
       setProgressStage(event.payload.stage);
       setProgressMessage(event.payload.message);
       setProgressValue(event.payload.progress);
@@ -91,34 +100,6 @@ export default function App() {
     const stored = window.localStorage.getItem("ocra.splitByHr");
     if (stored === "true") {
       setSplitByHr(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!isTauri) {
-      setIsMac(false);
-      return;
-    }
-    platform()
-      .then((os) => setIsMac(os === "macos"))
-      .catch(() => {
-        setIsMac(false);
-      });
-  }, [isTauri]);
-
-  useEffect(() => {
-    const stored = window.localStorage.getItem("ocra.backend");
-    if (stored === "mlx" || stored === "paddle" || stored === "glm") {
-      setBackendMode(stored);
-      return;
-    }
-    setBackendMode(isMac ? "mlx" : "paddle");
-  }, [isMac]);
-
-  useEffect(() => {
-    const stored = window.localStorage.getItem("ocra.glmApiKey");
-    if (stored) {
-      setGlmApiKey(stored);
     }
   }, []);
 
@@ -242,11 +223,15 @@ export default function App() {
       setError("먼저 PDF를 선택해 주세요.");
       return;
     }
-    let deviceForRun = deviceMode;
+    const deviceForRun = deviceMode;
     const target = await ensureMarkdownExportPath();
     if (!target) {
       return;
     }
+    const [requestedOutputDir, requestedOutputStem] = await Promise.all([
+      dirname(target),
+      basename(target, ".md"),
+    ]);
     setIsConverting(true);
     setError(null);
     setWarning(null);
@@ -259,16 +244,17 @@ export default function App() {
     try {
       const result = await invoke<ConvertResult>("convert_pdf_to_markdown", {
         request: {
+          jobId: "single-job",
           pdfPath,
-          outputMarkdownPath: target,
+          outputDir: requestedOutputDir,
+          outputStem: requestedOutputStem,
           device: deviceForRun,
-          backend: backendMode,
-          glmApiKey: glmApiKey.trim() || null,
+          runtimeOptions: {},
         },
       });
       setMarkdown(result.markdown);
-      setMarkdownPath(result.markdown_path);
-      setOutputDir(result.output_dir);
+      setMarkdownPath(result.markdownPath);
+      setOutputDir(result.outputDir);
       setWarning(result.warning ?? null);
       setProgressMessage("완료");
       setProgressValue(100);
@@ -421,13 +407,7 @@ export default function App() {
             <p className="toolbar-sub">로컬 파이프라인으로 PDF를 문서 자산으로 전환합니다.</p>
           </div>
           <div className="chip-group">
-            <div className="chip">
-              {backendMode === "mlx"
-                ? "PaddleOCR-VL-1.5 (MLX)"
-                : backendMode === "glm"
-                  ? "GLM-OCR (SDK)"
-                  : "PaddleOCR 문서 파서"}
-            </div>
+            <div className="chip">PaddleOCR-VL-1.6</div>
             <div className="chip">Local Runtime</div>
             <button type="button" className="icon-button" onClick={() => setShowSettings(true)}>
               설정
@@ -458,65 +438,6 @@ export default function App() {
                 </button>
               </div>
               <div className="modal-body">
-                <div className="setting-row">
-                  <div>
-                    <div className="setting-label">OCR 백엔드</div>
-                    <div className="setting-desc">MLX, PaddleOCR 문서 파서, GLM-OCR SDK를 선택합니다.</div>
-                  </div>
-                  <div className="mode-toggle">
-                    <button
-                      type="button"
-                      className={`toggle-button ${backendMode === "mlx" ? "active" : ""}`}
-                      onClick={() => {
-                        setBackendMode("mlx");
-                        window.localStorage.setItem("ocra.backend", "mlx");
-                      }}
-                    >
-                      MLX
-                    </button>
-                    <button
-                      type="button"
-                      className={`toggle-button ${backendMode === "paddle" ? "active" : ""}`}
-                      onClick={() => {
-                        setBackendMode("paddle");
-                        window.localStorage.setItem("ocra.backend", "paddle");
-                      }}
-                    >
-                      PaddleOCR 문서 파서
-                    </button>
-                    <button
-                      type="button"
-                      className={`toggle-button ${backendMode === "glm" ? "active" : ""}`}
-                      onClick={() => {
-                        setBackendMode("glm");
-                        window.localStorage.setItem("ocra.backend", "glm");
-                      }}
-                    >
-                      GLM-OCR (SDK)
-                    </button>
-                  </div>
-                </div>
-                {backendMode === "glm" ? (
-                  <div className="setting-row">
-                    <div>
-                      <div className="setting-label">GLM API Key (선택)</div>
-                      <div className="setting-desc">
-                        입력 시 MaaS 우선 사용, 비어 있으면 로컬 서버 자동 시도(Ollama).
-                      </div>
-                    </div>
-                    <input
-                      type="password"
-                      className="input"
-                      value={glmApiKey}
-                      placeholder="sk-..."
-                      onChange={(event) => {
-                        const next = event.target.value;
-                        setGlmApiKey(next);
-                        window.localStorage.setItem("ocra.glmApiKey", next);
-                      }}
-                    />
-                  </div>
-                ) : null}
                 <div className="setting-row">
                   <div>
                     <div className="setting-label">XHTML 분할</div>

@@ -397,15 +397,30 @@ def run_pipeline(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=True, help="입력 PDF 경로")
-    parser.add_argument("--output", required=True, help="출력 디렉터리")
+    parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--input", required=False, help="입력 PDF 경로")
+    parser.add_argument("--output", required=False, help="출력 디렉터리")
     parser.add_argument("--progress-file", required=False, help="진행률 저장 경로")
     parser.add_argument("--total-pages", required=False, type=int, help="총 페이지 수")
     parser.add_argument("--result-json", required=False, help="결과 JSON 저장 경로")
     args = parser.parse_args()
 
     try:
-        result = run_pipeline(args.input, args.output, args.progress_file, args.total_pages)
+        device = os.environ.get("OCRA_DEVICE", "auto")
+        runtime_options = json.loads(os.environ.get("OCRA_RUNTIME_OPTIONS", "{}"))
+        if args.probe:
+            print(json.dumps(resolve_runtime(device, runtime_options).to_dict(), ensure_ascii=False))
+            return
+        if not args.input or not args.output:
+            parser.error("--input and --output are required unless --probe is used")
+        result = run_pipeline(
+            args.input,
+            args.output,
+            args.progress_file,
+            args.total_pages,
+            device=device,
+            runtime_options=runtime_options,
+        )
         payload = json.dumps(result, ensure_ascii=False)
         if args.result_json:
             with open(args.result_json, "w", encoding="utf-8") as handle:
