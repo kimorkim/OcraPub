@@ -10,6 +10,24 @@ export type RuntimeInfo = {
   warning: string | null;
 };
 
+export type ProgressEvent = {
+  jobId: string;
+  stage: string;
+  message: string;
+  progress: number;
+  elapsedSeconds: number;
+  etaSeconds: number | null;
+};
+
+export type ConvertResult = {
+  markdownPath: string;
+  markdown: string;
+  outputDir: string;
+  epubPath: string | null;
+  warning: string | null;
+  runtime: RuntimeInfo;
+};
+
 export type Job = {
   id: string;
   sourcePath: string;
@@ -21,6 +39,8 @@ export type Job = {
   status: JobStatus;
   progress: number;
   message: string;
+  elapsedSeconds?: number;
+  etaSeconds?: number | null;
   createdAt: string;
   completedAt?: string;
   markdownPath?: string;
@@ -29,10 +49,10 @@ export type Job = {
   error?: string;
 };
 
-type JobCompletion = {
+export type JobCompletion = {
   markdownPath: string;
   epubPath?: string | null;
-  runtime: RuntimeInfo;
+  runtime?: RuntimeInfo;
 };
 
 const terminal = (job: Job) => job.status === "completed" || job.status === "failed";
@@ -70,7 +90,7 @@ export function completeJob(job: Job, result: JobCompletion, completedAt = new D
     message: "완료",
     markdownPath: result.markdownPath,
     ...(result.epubPath ? { epubPath: result.epubPath } : {}),
-    runtime: result.runtime,
+    ...(result.runtime ? { runtime: result.runtime } : {}),
     completedAt,
   };
 }
@@ -81,7 +101,34 @@ export function failJob(job: Job, error: string, completedAt = new Date().toISOS
 }
 
 export function removeQueuedJob(jobs: Job[], id: string): Job[] {
-  return jobs.filter((job) => job.id !== id || job.status !== "queued");
+  return jobs.some((job) => job.id === id && job.status === "queued")
+    ? jobs.filter((job) => job.id !== id)
+    : jobs;
+}
+
+export function retryJob(
+  job: Job,
+  id: string = crypto.randomUUID(),
+  createdAt = new Date().toISOString(),
+): Job {
+  if (!terminal(job)) throw new Error("Only terminal jobs can be retried");
+  if (id === job.id) throw new Error("A retry requires a new job ID");
+  const retried = {
+    ...job,
+    id,
+    status: "queued" as const,
+    progress: 0,
+    message: "\uB300\uAE30 \uC911",
+    createdAt,
+  };
+  delete retried.completedAt;
+  delete retried.markdownPath;
+  delete retried.epubPath;
+  delete retried.runtime;
+  delete retried.error;
+  delete retried.elapsedSeconds;
+  delete retried.etaSeconds;
+  return retried;
 }
 
 export function limitHistory(jobs: Job[]): Job[] {

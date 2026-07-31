@@ -1,9 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState } from "react";
 import appIcon from "./assets/app-icon.png";
 import Icon from "./components/Icon";
-import type { DeviceMode, Job, OutputMode, RuntimeInfo } from "./jobQueue";
+import {
+  completeJob,
+  failJob,
+  loadJobs,
+  nextQueuedJob,
+  removeQueuedJob,
+  saveJobs,
+  startJob,
+  type ConvertResult,
+  type DeviceMode,
+  type Job,
+  type JobCompletion,
+  type OutputMode,
+  type ProgressEvent,
+  type RuntimeInfo,
+} from "./jobQueue";
 
 type View = "convert" | "history" | "settings";
 type RuntimeOptions = {
@@ -32,6 +48,12 @@ const NAV_ITEMS: { id: View; label: string }[] = [
   { id: "history", label: "기록" },
   { id: "settings", label: "설정" },
 ];
+
+const outputFilePath = (job: Job, extension: string) => {
+  const separator = job.outputDir.includes("\\") ? "\\" : "/";
+  const stem = job.sourceName.replace(/\.(pdf|md)$/i, "");
+  return `${job.outputDir.replace(/[\\/]$/, "")}${separator}${stem}.${extension}`;
+};
 
 const STATUS_LABELS: Record<Job["status"], string> = {
   queued: "대기",
@@ -67,7 +89,9 @@ export default function App() {
   const [view, setView] = useState<View>("convert");
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [isCompact, setIsCompact] = useState(() => window.matchMedia("(max-width: 979px)").matches);
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const [jobs, setJobs] = useState<Job[]>(() => loadJobs(window.localStorage));
+  const [queueStarted, setQueueStarted] = useState(false);
+  const [runningJobId, setRunningJobId] = useState<string | null>(null);
   const [device, setDevice] = useState(savedSettings.device);
   const [outputMode, setOutputMode] = useState(savedSettings.outputMode);
   const [outputDir, setOutputDir] = useState(savedSettings.outputDir);
@@ -78,6 +102,7 @@ export default function App() {
   const inspectorTriggerRef = useRef<HTMLButtonElement>(null);
   const inspectorCloseRef = useRef<HTMLButtonElement>(null);
   const runtimeProbeIdRef = useRef(0);
+  const runningJobIdRef = useRef<string | null>(null);
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
   const queuedJobs = jobs.filter((job) => job.status === "queued");
   const runningJobs = jobs.filter((job) => job.status === "running");
@@ -109,12 +134,126 @@ export default function App() {
   }
   const canStart = queuedJobs.length > 0 && queuedJobs.every((job) => Boolean(job.outputDir));
 
+  const processJob = async (job: Job): Promise<JobCompletion> => {
+    const title = job.sourceName.replace(/\.(pdf|md)$/i, "");
+    const epubOutputPath = outputFilePath(job, "epub");
+
+    if (job.sourceType === "md") {
+      if (job.outputMode === "markdown") return { markdownPath: job.sourcePath };
+      const epubPath = await invoke<string>("export_markdown_to_epub", {
+        request: {
+          markdownPath: job.sourcePath,
+          outputEpubPath: epubOutputPath,
+          title,
+          splitByHr: false,
+        },
+      });
+      return { markdownPath: job.sourcePath, epubPath };
+    }
+
+    const result = await invoke<ConvertResult>("convert_pdf_to_markdown", {
+      request: {
+        jobId: job.id,
+        pdfPath: job.sourcePath,
+        outputDir: job.outputDir,
+        outputStem: title,
+        device: job.device,
+        runtimeOptions,
+        ...(job.outputMode === "markdown-epub"
+          ? {
+              epub: {
+                outputPath: epubOutputPath,
+                title,
+                splitByHr: false,
+              },
+            }
+          : {}),
+      },
+    });
+    return {
+      markdownPath: result.markdownPath,
+      epubPath: result.epubPath,
+      runtime: result.runtime,
+    };
+  };
+
   useEffect(() => {
     const media = window.matchMedia("(max-width: 979px)");
     const updateCompactMode = () => setIsCompact(media.matches);
     media.addEventListener("change", updateCompactMode);
     return () => media.removeEventListener("change", updateCompactMode);
   }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let stopListening: (() => void) | undefined;
+    void listen<ProgressEvent>("ocr:progress", ({ payload }) => {
+      if (payload.jobId !== runningJobIdRef.current) return;
+      setJobs((current) =>
+        current.map((job) =>
+          job.id === payload.jobId && job.status === "running"
+            ? {
+                ...job,
+                progress: payload.progress,
+                message: payload.message,
+                elapsedSeconds: payload.elapsedSeconds,
+                etaSeconds: payload.etaSeconds,
+              }
+            : job,
+        ),
+      );
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopListening = unlisten;
+      })
+      .catch((error: unknown) => {
+        if (!disposed) setNotice(error instanceof Error ? error.message : String(error));
+      });
+    return () => {
+      disposed = true;
+      stopListening?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    saveJobs(window.localStorage, jobs);
+  }, [jobs]);
+
+  useEffect(() => {
+    if (!queueStarted || runningJobId) return;
+    const job = nextQueuedJob(jobs);
+    if (!job) {
+      setQueueStarted(false);
+      return;
+    }
+
+    runningJobIdRef.current = job.id;
+    setRunningJobId(job.id);
+    setJobs((current) =>
+      current.map((item) => (item.id === job.id && item.status === "queued" ? startJob(item) : item)),
+    );
+    void processJob(job)
+      .then((result) => {
+        setJobs((current) =>
+          current.map((item) =>
+            item.id === job.id && item.status === "running" ? completeJob(item, result) : item,
+          ),
+        );
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        setJobs((current) =>
+          current.map((item) =>
+            item.id === job.id && item.status === "running" ? failJob(item, message) : item,
+          ),
+        );
+      })
+      .finally(() => {
+        runningJobIdRef.current = null;
+        setRunningJobId(null);
+      });
+  }, [jobs, queueStarted, runningJobId]);
 
   useEffect(() => {
     if (inspectorOpen && isCompact) {
@@ -295,7 +434,12 @@ export default function App() {
                   <Icon name="add" size={17} />
                   파일 추가
                 </button>
-                <button className="button primary" type="button" disabled={!canStart}>
+                <button
+                  className="button primary"
+                  type="button"
+                  disabled={!canStart || queueStarted}
+                  onClick={() => setQueueStarted(true)}
+                >
                   <Icon name="play" size={17} />
                   변환 시작
                 </button>
@@ -331,6 +475,10 @@ export default function App() {
                         <span>{job.sourceType.toUpperCase()}</span>
                         <span>{job.outputMode === "markdown-epub" ? "Markdown + EPUB" : "Markdown"}</span>
                         <span>{job.message}</span>
+                        {job.elapsedSeconds !== undefined ? <span>{job.elapsedSeconds}초</span> : null}
+                        {job.etaSeconds !== undefined ? (
+                          <span>{job.etaSeconds === null ? "남은 시간 계산 중" : `약 ${job.etaSeconds}초 남음`}</span>
+                        ) : null}
                       </div>
                       <progress aria-label={`${job.sourceName} 진행률`} max="100" value={job.progress}>
                         {job.progress}%
@@ -342,6 +490,7 @@ export default function App() {
                         type="button"
                         aria-label={`${job.sourceName} 대기열에서 제거`}
                         title="대기열에서 제거"
+                        onClick={() => setJobs((current) => removeQueuedJob(current, job.id))}
                       >
                         <Icon name="trash" size={17} />
                       </button>
