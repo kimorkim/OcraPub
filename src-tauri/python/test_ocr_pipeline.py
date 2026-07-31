@@ -196,6 +196,71 @@ class PipelineRunTests(unittest.TestCase):
         self.assertIn("MLX-VLM server did not start", result["warning"])
         self.assertIn("CPU", result["warning"])
 
+    def test_cuda_pipeline_failure_retries_once_on_cpu(self):
+        fake = FakePipeline()
+        runtimes = []
+
+        def create_pipeline(runtime, _options):
+            runtimes.append(runtime.runtime)
+            if runtime.runtime == "cuda":
+                raise RuntimeError("CUDA pipeline initialization failed")
+            return fake
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            ocr_pipeline, "_create_pipeline", side_effect=create_pipeline
+        ), patch.object(
+            ocr_pipeline,
+            "resolve_runtime",
+            return_value=ocr_pipeline.RuntimeInfo("cuda", "NVIDIA RTX"),
+        ), patch.object(
+            ocr_pipeline, "_ensure_vlm_server"
+        ):
+            result = ocr_pipeline.run_pipeline(
+                "input.pdf",
+                str(pathlib.Path(directory, "output")),
+                None,
+                2,
+                device="gpu",
+            )
+
+        self.assertEqual(runtimes, ["cuda", "cpu"])
+        self.assertEqual(result["runtime"]["runtime"], "cpu")
+        self.assertIn("CUDA pipeline initialization failed", result["warning"])
+        self.assertIn("CPU", result["warning"])
+
+    def test_postprocessing_failure_retries_once_on_cpu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = pathlib.Path(directory, "output")
+            failing = FakePipeline()
+
+            def fail_postprocessing(pages, **kwargs):
+                pathlib.Path(output_dir, "accelerator.tmp").write_text("partial", encoding="utf-8")
+                raise RuntimeError("cross-page reconstruction failed")
+
+            failing.restructure_pages = fail_postprocessing
+            fake = FakePipeline()
+            with patch.object(
+                ocr_pipeline, "_create_pipeline", side_effect=[failing, fake]
+            ), patch.object(
+                ocr_pipeline,
+                "resolve_runtime",
+                return_value=ocr_pipeline.RuntimeInfo("cuda", "NVIDIA RTX"),
+            ), patch.object(
+                ocr_pipeline, "_ensure_vlm_server"
+            ):
+                result = ocr_pipeline.run_pipeline(
+                    "input.pdf",
+                    str(output_dir),
+                    None,
+                    2,
+                    device="gpu",
+                )
+
+            self.assertFalse(pathlib.Path(output_dir, "accelerator.tmp").exists())
+        self.assertEqual(result["runtime"]["runtime"], "cpu")
+        self.assertIn("cross-page reconstruction failed", result["warning"])
+        self.assertIn("CPU", result["warning"])
+
     def test_writes_only_inside_the_supplied_run_directory(self):
         fake = FakePipeline()
         with tempfile.TemporaryDirectory() as directory:

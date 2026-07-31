@@ -294,34 +294,16 @@ def _create_pipeline(runtime: RuntimeInfo, options: dict):
     return PaddleOCRVL(model_name=MODEL_NAME, **pipeline_kwargs(runtime, options))
 
 
-def run_pipeline(
+def _run_pipeline_attempt(
+    runtime: RuntimeInfo,
     input_path: str,
     output_dir: str,
     progress_file: str | None,
     total_pages: int | None,
-    device: str = "auto",
-    runtime_options: dict | None = None,
+    options: dict,
 ) -> dict:
-    options = dict(runtime_options or {})
-    if progress_file:
-        options["progressFile"] = progress_file
-    runtime = resolve_runtime(device, options)
-    try:
-        _ensure_vlm_server(runtime, options)
-    except RuntimeError as exc:
-        if runtime.runtime not in {"mlx", "vulkan"}:
-            raise
-        runtime = RuntimeInfo(
-            "cpu",
-            "CPU",
-            warning=(
-                f"{exc} GPU VLM server startup failed; using CPU. "
-                "Check the server and model paths before retrying GPU."
-            ),
-        )
-        _ensure_vlm_server(runtime, options)
+    _ensure_vlm_server(runtime, options)
     pipeline = _create_pipeline(runtime, options)
-    os.makedirs(output_dir, exist_ok=True)
     existing_markdown = set(glob.glob(os.path.join(output_dir, "*.md")))
     pages = []
     for index, result in enumerate(pipeline.predict(input=input_path), start=1):
@@ -354,6 +336,63 @@ def run_pipeline(
         "warning": runtime.warning,
         "runtime": runtime.to_dict(),
     }
+
+
+def _remove_new_outputs(output_dir: str, existing_outputs: set[str]) -> None:
+    for name in set(os.listdir(output_dir)) - existing_outputs:
+        path = os.path.join(output_dir, name)
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def run_pipeline(
+    input_path: str,
+    output_dir: str,
+    progress_file: str | None,
+    total_pages: int | None,
+    device: str = "auto",
+    runtime_options: dict | None = None,
+) -> dict:
+    options = dict(runtime_options or {})
+    if progress_file:
+        options["progressFile"] = progress_file
+    runtime = resolve_runtime(device, options)
+    os.makedirs(output_dir, exist_ok=True)
+    existing_outputs = set(os.listdir(output_dir))
+    try:
+        return _run_pipeline_attempt(
+            runtime,
+            input_path,
+            output_dir,
+            progress_file,
+            total_pages,
+            options,
+        )
+    except Exception as exc:
+        if runtime.runtime == "cpu":
+            raise
+        _remove_new_outputs(output_dir, existing_outputs)
+        cpu_runtime = RuntimeInfo(
+            "cpu",
+            "CPU",
+            warning=(
+                f"{runtime.device} acceleration failed: {exc} Retried once on CPU. "
+                "Check the accelerator, server, and model configuration before retrying GPU."
+            ),
+        )
+        return _run_pipeline_attempt(
+            cpu_runtime,
+            input_path,
+            output_dir,
+            progress_file,
+            total_pages,
+            options,
+        )
 
 
 def main() -> None:
